@@ -106,7 +106,7 @@ shasum -a 256 /tmp/verify.zip    # cask 의 sha256 과 동일해야 함
 
 - **① cask 가 stale 되기 쉽다** — 과거 cask 가 1.5.13 에 멈춰 brew 사용자가 1.5.14~1.5.20 을 통째로 놓친 적 있음. **릴리스마다 4단계를 빼먹지 말 것.** (GitHub Release 만 올리고 cask 를 안 올리는 게 가장 흔한 실수.)
 - **② 개발 머신에서 `brew upgrade` 금지** — `make dev` 는 `/Applications/DockPeek.app` 번들 안 바이너리만 교체하지만, `brew upgrade --cask dockpeek` 는 번들을 통째로 갈아끼워 **손쉬운 사용/화면 기록 권한이 날아간다**. 코드는 같으니 개발 머신에선 그냥 둔다.
-- **③ self-signed → Gatekeeper 경고 + 일부 백신 false-positive** — Apple Developer ID 미서명 + system-wide event tap + private SkyLight API 조합. **의도된 트레이드오프**다(고치려고 private API 를 들어내면 그게 곧 기능 상실). cask 의 `postflight` 가 `xattr -dr com.apple.quarantine` 로 quarantine 을 떼고, `caveats` 가 첫 실행/권한 안내를 한다. 자세한 배경은 [private-apis.md](private-apis.md).
+- **③ self-signed → Gatekeeper 경고 + 일부 백신 false-positive** — Apple Developer ID 미서명 + system-wide event tap + private SkyLight API 조합. **의도된 트레이드오프**다(고치려고 private API 를 들어내면 그게 곧 기능 상실). cask 의 `postflight_steps` 가 설치 시 `{{appdir}}` 경로를 해석해 `xattr -dr com.apple.quarantine` 로 quarantine 을 떼고, `caveats` 가 첫 실행/권한 안내를 한다. 자세한 배경은 [private-apis.md](private-apis.md).
 
 ## 워크드 예시 — v1.5.22 (2026-06)
 

@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
     private static let asleepPollInterval: TimeInterval = 5     // displays off: only watch for wake
     private var displaysAsleep = false
     private var hoverSampler = HoverSampler()
+    private static let hoverPrepareDelay: TimeInterval = 0.2   // ignore brief passes before capturing
     private static let hoverFirstDelay: TimeInterval = 0.5      // first-hover dwell before showing
     fileprivate var cachedDockRect: CGRect = .zero
     fileprivate var previewIsVisible = false {
@@ -331,8 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
     private func stopHoverMonitor() {
         hoverPollTimer?.cancel()
         hoverPollTimer = nil
-        hoverTimer?.cancel()
-        hoverTimer = nil
+        cancelHover()
         hoverDismissTimer?.cancel()
         hoverDismissTimer = nil
         lastHoveredBundleID = nil
@@ -393,6 +393,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
         let cgPoint = cursorPoint
         let inDock = cachedDockRect.contains(cgPoint)
         previewIsVisible = previewPanel.isPresenting
+        // A click clears the dwell immediately. Give its queued preview a chance
+        // to claim the work, then discard it on a pass-through click.
+        if hoverTimer == nil, !previewIsVisible { windowManager.discardPreparation() }
         // While a first-hover dwell is armed (panel not yet visible), keep polling
         // active even off the Dock — otherwise leaving the Dock before the preview
         // appears skips processHoverEvent, so the pending timer never gets cancelled
@@ -487,7 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
         guard previewPanel.isPresenting || hoverTimer != nil else { return }
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         if app.bundleIdentifier == Bundle.main.bundleIdentifier { return }
-        hoverTimer?.cancel(); hoverTimer = nil
+        cancelHover()
         hoverDismissTimer?.cancel(); hoverDismissTimer = nil
         lastHoveredBundleID = nil
         guard previewPanel.isPresenting else { return }
@@ -520,8 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
 
         // Mouse is outside both dock and preview panel
         if !inDock || dockApp == nil {
-            hoverTimer?.cancel()
-            hoverTimer = nil
+            cancelHover()
             if previewPanel.isVisible {
                 // Overshot above the preview's top edge → the user is clearly
                 // leaving; kill it instantly with no fade. The delayed dismiss
@@ -576,8 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
         // Dock). Clear lastHoveredBundleID so whatever app the cursor finally
         // settles on is re-evaluated and armed afresh.
         if motion == .fast {
-            hoverTimer?.cancel()
-            hoverTimer = nil
+            cancelHover()
             // Only forget the app when no panel is up — while a preview is
             // visible, lastHoveredBundleID must stay equal to the displayed app.
             if !previewPanel.isVisible { lastHoveredBundleID = nil }
@@ -586,7 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
 
         // Different app — cancel old timer. Keep the current panel up so the
         // switch can swap content in place (no dismiss/re-fade).
-        hoverTimer?.cancel()
+        cancelHover()
         let wasVisible = previewPanel.isVisible
         if wasVisible { highlightOverlay.hide() }
         lastHoveredBundleID = bundleID
@@ -594,7 +595,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
         // New app can't produce a preview → drop the old panel and stop.
         guard dockApp.isRunning, let pid = dockApp.pid,
               !appState.isExcluded(bundleID: dockApp.bundleIdentifier) else {
-            hoverTimer = nil
             if wasVisible {
                 previewPanel.dismissPanel(animated: false)
                 previewIsVisible = false
@@ -607,28 +607,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
         // fast passes — so an instant switch here only fires on a deliberate,
         // settled move, giving a snappy Windows-like feel. First hover → dwell.
         if wasVisible {
-            hoverTimer = nil
             handleHoverPreview(for: pid, at: cgPoint, reuse: true)
         } else {
-            let task = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.hoverTimer = nil
-                // The cursor can leave between the last poll and the dwell deadline.
-                let point = self.cursorPoint
-                guard self.isPointInDockArea(point), self.dockInspector.appAtPoint(point)?.pid == pid else {
-                    self.lastHoveredBundleID = nil
-                    return
-                }
-                self.handleHoverPreview(for: pid, at: point, reuse: false)
-            }
-            hoverTimer = task
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverFirstDelay, execute: task)
+            scheduleHover(for: pid)
         }
+    }
+
+    private func cancelHover() {
+        hoverTimer?.cancel()
+        hoverTimer = nil
+        windowManager.discardPreparation()
+    }
+
+    private func hoverPoint(for pid: pid_t) -> CGPoint? {
+        let point = cursorPoint
+        guard !displaysAsleep, isPointInDockArea(point),
+              let app = dockInspector.appAtPoint(point), app.pid == pid,
+              !appState.isExcluded(bundleID: app.bundleIdentifier) else { return nil }
+        return point
+    }
+
+    private func scheduleHover(for pid: pid_t) {
+        let start = DispatchTime.now()
+        let show = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hoverTimer = nil
+            guard let point = self.hoverPoint(for: pid) else {
+                self.windowManager.discardPreparation()
+                self.lastHoveredBundleID = nil
+                return
+            }
+            self.handleHoverPreview(for: pid, at: point, reuse: false)
+        }
+        hoverTimer = show
+
+        // Only prepare a settled, permitted target. The original deadline and
+        // final hit test still decide whether a panel may appear.
+        DispatchQueue.main.asyncAfter(deadline: start + Self.hoverPrepareDelay) { [weak self, weak show] in
+            guard let self, let show, !show.isCancelled, self.hoverTimer === show,
+                  !self.previewIsVisible, CGPreflightScreenCaptureAccess(),
+                  let point = self.hoverPoint(for: pid) else { return }
+            let windows = self.windowManager.windowsForApp(pid: pid, query: .preparation)
+            guard !windows.isEmpty else { return }
+            let metrics = self.previewPanel.previewMetrics(
+                CGFloat(self.appState.thumbnailSize), count: windows.count, near: point
+            )
+            _ = self.previewWindows(windows, metrics: metrics)
+        }
+        DispatchQueue.main.asyncAfter(deadline: start + Self.hoverFirstDelay, execute: show)
     }
 
     private func handleHoverPreview(for pid: pid_t, at point: CGPoint, reuse: Bool) {
         let windows = windowManager.windowsForApp(pid: pid)
         guard !windows.isEmpty else {
+            windowManager.discardPreparation()
             // New app has no previewable windows — drop the lingering panel.
             if reuse, previewPanel.isVisible {
                 highlightOverlay.hide()
@@ -929,13 +961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
 
     // MARK: - Preview
 
-    private func showPreviewForWindows(_ windows: [WindowInfo], at point: CGPoint, interactive: Bool, reuse: Bool = false) {
-        previewIsVisible = true
-        // Size the cards and their bitmaps for the display showing this preview.
-        let metrics = previewPanel.previewMetrics(
-            CGFloat(appState.thumbnailSize), count: windows.count, near: point
-        )
-
+    private func previewWindows(_ windows: [WindowInfo], metrics: PreviewMetrics) -> [WindowInfo] {
         // Cache hits render immediately; misses are captured off the main thread
         // and merged into the panel when ready.
         var enriched = windows
@@ -950,13 +976,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
             }
         }
 
-        windowManager.loadThumbnails(
+        let ready = windowManager.loadThumbnails(
             for: missingIDs, maxSize: metrics.thumbnailSize, scale: metrics.scale
         ) { [weak self] thumbnails in
             guard let self, self.previewIsVisible else { return }
             self.previewPanel.updateThumbnails(thumbnails)
         }
 
+        if !ready.isEmpty {
+            for i in enriched.indices where enriched[i].thumbnail == nil {
+                enriched[i].thumbnail = ready[enriched[i].id]
+            }
+        }
+        return enriched
+    }
+
+    private func showPreviewForWindows(_ windows: [WindowInfo], at point: CGPoint, interactive: Bool, reuse: Bool = false) {
+        previewIsVisible = true
+        // Size the cards and their bitmaps for the display showing this preview.
+        let metrics = previewPanel.previewMetrics(
+            CGFloat(appState.thumbnailSize), count: windows.count, near: point
+        )
+
+        let enriched = previewWindows(windows, metrics: metrics)
         previewPanel.showPreview(
             windows: enriched,
             metrics: metrics,

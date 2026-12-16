@@ -68,7 +68,7 @@ DockPeek requires two system permissions:
 
 1. Launch DockPeek — a menubar icon appears
 2. Click the menubar icon for a menu (Settings, About, Quit)
-3. Click any Dock icon for an app with 2+ windows
+3. Click a Dock icon for an app with 2+ windows, or hover for half a second. With Screen Recording access, DockPeek starts preparing thumbnails after 0.2 seconds on the same icon. Leaving before the preview opens discards those images.
 4. A preview panel pops up with thumbnails of all windows
 5. Click a thumbnail to switch to that window. If the cards are wider than the screen, scroll horizontally or use the arrow keys in a click preview.
 6. Hover a thumbnail to see a live preview overlay at the window's actual position
@@ -109,7 +109,7 @@ Click the menubar icon → **Settings...** (or press **Cmd+,**) to open the sett
 1. A `CGEventTap` (session-level) intercepts global left-click events
 2. A fast geometric check determines if the click is in the Dock area
 3. Accessibility API identifies which app icon was clicked
-4. DockPeek checks on-screen windows against Accessibility and shows cached thumbnails immediately. It captures up to two missing thumbnails at a time with `CGWindowListCreateImage` and fills the cards as results arrive.
+4. DockPeek checks on-screen windows against Accessibility and shows cached thumbnails immediately. ScreenCaptureKit captures individual windows at the requested thumbnail size. Cards fill in as the results arrive.
 5. A floating preview panel is displayed with keyboard navigation and snap controls
 6. Selecting a window activates it via the SkyLight private API (same approach as AltTab)
 7. A background watchdog monitors accessibility permission to prevent system freezes if revoked
@@ -127,7 +127,8 @@ DockPeek/
 │   ├── EventTapManager.swift      # CGEventTap for global click interception
 │   ├── HoverSampler.swift         # Cursor speed and settling over a Dock icon
 │   ├── DockAXInspector.swift      # Accessibility hit-test for Dock icons
-│   ├── WindowManager.swift        # Window enumeration, thumbnails, activation
+│   ├── WindowManager.swift        # Window enumeration, capture scheduling, activation
+│   ├── WindowCapture.swift        # Single-window screenshots with ScreenCaptureKit
 │   ├── AccessibilityManager.swift # Permission check & prompt
 │   └── DockAnchorManager.swift    # Pin Dock to primary via com.apple.dock prefs
 ├── UI/
@@ -161,7 +162,7 @@ make clean      # Remove build artifacts
 ## Known Limitations
 
 - macOS has no official Dock click API — DockPeek relies on Accessibility hit-testing, which may change across OS versions
-- `CGWindowListCreateImage` is deprecated since macOS 14 but still works; future versions may require ScreenCaptureKit migration
+- A window completely outside all displays may have a placeholder thumbnail if ScreenCaptureKit cannot capture it
 - Auto-hide Dock can cause timing edge cases where the hit-test misses
 
 ## License

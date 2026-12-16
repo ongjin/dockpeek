@@ -99,7 +99,7 @@ TEST_FILES := $(filter-out DockPeek/App/DockPeekApp.swift,$(SWIFT_FILES)) $(wild
 
 test:
 	@mkdir -p build/Test
-	@swiftc $(SWIFT_FLAGS) -Onone -suppress-warnings -o build/Test/checks $(TEST_FILES)
+	@swiftc $(SWIFT_FLAGS) -Onone -o build/Test/checks $(TEST_FILES)
 	@build/Test/checks
 
 # End-to-end check against the running /Applications build. It moves the real

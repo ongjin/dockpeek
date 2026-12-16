@@ -17,7 +17,9 @@ struct Checks {
         checkVersionOrdering()
         checkHoverMotion()
         checkDownscale()
+        checkCaptureSize()
         checkThumbnailDelivery()
+        checkPreparedThumbnails()
         checkPreviewSwitch()
         checkSlowTail()
         checkOverlayCapture()
@@ -112,6 +114,28 @@ struct Checks {
         expect(pixels(grayThumb).map { $0 == (400, 300) } ?? false, "non-RGB thumbnails do not retain a full capture")
     }
 
+    static func checkCaptureSize() {
+        let size = CGSize(width: 3840, height: 2160)
+        expect(WindowCapture.pixelSize(size, maxPixels: 266) == CGSize(width: 266, height: 150),
+               "request a card-sized image from ScreenCaptureKit")
+        expect(WindowCapture.pixelSize(size, maxPixels: nil) == size, "overlay keeps nominal pixels")
+        expect(WindowCapture.pixelSize(.zero, maxPixels: 200) == nil, "skip a window without capture bounds")
+        let thin = CGSize(width: 1, height: 2400)
+        expect(WindowCapture.pixelSize(thin, maxPixels: 200) == CGSize(width: 1, height: 200),
+               "neither capture dimension rounds to zero")
+    }
+
+    /// A system capture can finish after cancellation. Keep the blocking test
+    /// gate off Swift's cooperative executor while simulating that delay.
+    static func awaitCapture(_ gate: DispatchSemaphore) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                _ = gate.wait(timeout: .now() + 2)
+                continuation.resume()
+            }
+        }
+    }
+
     /// Replace only the WindowServer read. Exercise the real scaling, cache and
     /// main-thread delivery, including a failed capture at each end of the list.
     static func checkThumbnailDelivery() {
@@ -122,7 +146,7 @@ struct Checks {
         var batches: [[CGWindowID]] = []
         let firstDelivered = DispatchSemaphore(value: 0)
         manager.loadThumbnails(for: [1, 2, 3, 4], maxSize: 120, scale: 1, capture: { id in
-            if id == 3 { _ = firstDelivered.wait(timeout: .now() + 1) }
+            if id == 3 { await awaitCapture(firstDelivered) }
             return id == 2 || id == 3 ? image : nil
         }) { batch in
             batches.append(batch.keys.sorted())
@@ -146,9 +170,9 @@ struct Checks {
         batches.removeAll()
         let releaseSlow = DispatchSemaphore(value: 0)
         var owner: NSObject? = NSObject()
-        weak var retainedOwner = owner
+        let ownerReleased = { [weak owner] in owner == nil }
         manager.loadThumbnails(for: [7, 8], maxSize: 120, scale: 2, capture: { id in
-            if id == 7 { _ = releaseSlow.wait(timeout: .now() + 1) }
+            if id == 7 { await awaitCapture(releaseSlow) }
             return image
         }) { [owner] batch in
             _ = owner
@@ -156,12 +180,17 @@ struct Checks {
             if batch[8] != nil { releaseSlow.signal() }
         }
         owner = nil
+        expect(!ownerReleased(), "keep the callback alive while captures are pending")
         waitForThumbnails()
-        expect(retainedOwner == nil, "a finished load releases its callback while the preview stays open")
+        expect(ownerReleased(), "a finished load releases its callback while the preview stays open")
         expect(batches == [[8], [7]], "a slow first window does not block a ready card")
         let retina = manager.cachedThumbnail(for: 7, maxSize: 120, scale: 2)
         expect(pixels(retina).map { $0 == (240, 150) } ?? false, "a 2x panel keeps Retina detail")
         expect(manager.cachedThumbnail(for: 7, maxSize: 120, scale: 1) === retina, "reuse a sharp bitmap when moving to 1x")
+        expect(manager.cachedThumbnail(for: 7, maxSize: 100, scale: 2) === retina,
+               "reuse larger cards when one more window narrows the row")
+        expect(manager.cachedThumbnail(for: 7, maxSize: 140, scale: 2) == nil,
+               "refresh when the row needs a sharper image")
 
         // Use separate previews so replacing one request cannot mask a missed
         // cancellation on dismissal.
@@ -178,6 +207,51 @@ struct Checks {
                switching.cachedThumbnail(for: 6, maxSize: 120, scale: 1) == nil, "cancelled captures never populate the cache")
     }
 
+    static func checkPreparedThumbnails() {
+        let image = makeImage(width: 320, height: 200, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+        let manager = WindowManager()
+        let release = DispatchSemaphore(value: 0)
+        let duplicate = DispatchSemaphore(value: 0)
+        var delivered: [CGWindowID] = []
+        manager.loadThumbnails(for: [1, 2], maxSize: 120, scale: 1, capture: { id in
+            if id == 2 { await awaitCapture(release) }
+            return image
+        }) { _ in expect(false, "keep unfinished hover results private") }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        expect(manager.cachedThumbnail(for: 1, maxSize: 120, scale: 1) == nil,
+               "hover preparation does not publish to the cache")
+        manager.isPreviewVisible = true
+        let ready = manager.loadThumbnails(for: [1, 2], maxSize: 120, scale: 1, capture: { _ in
+            duplicate.signal()
+            return image
+        }) { delivered.append(contentsOf: $0.keys) }
+        expect(ready.keys.sorted() == [1], "the first panel frame gets already captured cards")
+        release.signal()
+        let deadline = Date().addingTimeInterval(1)
+        while delivered.isEmpty, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        expect(delivered == [2] && duplicate.wait(timeout: .now()) == .timedOut,
+               "finish the original captures without restarting them")
+        expect(manager.cachedThumbnail(for: 1, maxSize: 120, scale: 1) != nil,
+               "cache prepared images once their preview opens")
+
+        manager.isPreviewVisible = false
+        manager.loadThumbnails(for: [3], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        manager.isPreviewVisible = true
+        let wrongScale = manager.loadThumbnails(for: [3], maxSize: 120, scale: 2, capture: { _ in image }) { _ in }
+        expect(wrongScale.isEmpty, "discard preparation when the target screen scale changes")
+
+        manager.isPreviewVisible = false
+        manager.loadThumbnails(for: [4], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        manager.discardPreparation()
+        manager.isPreviewVisible = true
+        let abandoned = manager.loadThumbnails(for: [4], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
+        expect(abandoned.isEmpty && manager.cachedThumbnail(for: 4, maxSize: 120, scale: 1) == nil,
+               "leaving the Dock discards even a fully prepared hover")
+    }
+
     // A WindowServer read already in progress cannot be interrupted. Replacing
     // the preview must not start another pair while those reads are blocked.
     static func checkPreviewSwitch() {
@@ -188,11 +262,13 @@ struct Checks {
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let extra = DispatchSemaphore(value: 0)
+        let obsolete = DispatchSemaphore(value: 0)
         var delivered: [CGWindowID] = []
         func record(_ batch: [CGWindowID: NSImage]) { delivered.append(contentsOf: batch.keys) }
         manager.loadThumbnails(for: [1, 2], maxSize: 120, scale: 1, capture: { _ in
             started.signal()
-            _ = release.wait(timeout: .now() + 2)
+            await awaitCapture(release)
+            if !Task.isCancelled { obsolete.signal() }
             return image
         }, completion: record)
         for _ in 0..<2 {
@@ -210,6 +286,7 @@ struct Checks {
         while delivered.isEmpty, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         expect(delivered == [5], "only the final preview receives results")
         expect(extra.wait(timeout: .now()) == .timedOut, "skip obsolete queued windows")
+        expect(obsolete.wait(timeout: .now()) == .timedOut, "cancel obsolete lookups before requesting pixels")
     }
 
     static func checkSlowTail() {
@@ -220,7 +297,7 @@ struct Checks {
         let release = DispatchSemaphore(value: 0)
         var delivered = Set<CGWindowID>()
         manager.loadThumbnails(for: [1, 2, 3], maxSize: 120, scale: 1, capture: { id in
-            if id == 3 { _ = release.wait(timeout: .now() + 2) }
+            if id == 3 { await awaitCapture(release) }
             return image
         }) { delivered.formUnion($0.keys) }
         let deadline = Date().addingTimeInterval(0.5)

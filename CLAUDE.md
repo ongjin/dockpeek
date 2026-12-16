@@ -59,7 +59,8 @@ DockPeek/
 │   ├── EventTapManager.swift   # session CGEventTap + 안전장치 watchdog
 │   ├── HoverSampler.swift      # hover 속도 판정과 빠른 이동 직후 정지 감지
 │   ├── DockAXInspector.swift   # Dock AX hit-test → bundle/pid
-│   ├── WindowManager.swift     # 창 enumeration·활성화·캡처 (private API fragile 코어)
+│   ├── WindowManager.swift     # 창 enumeration·활성화·캡처 예약
+│   ├── WindowCapture.swift     # ScreenCaptureKit 창 조회·단일 창 캡처
 │   ├── DockAnchorManager.swift # Dock 디스플레이 고정 (독립 서브시스템)
 │   └── AccessibilityManager.swift
 ├── UI/
@@ -87,7 +88,7 @@ hover 경로는 event tap 과 별개로 `AppDelegate` 의 adaptive 폴링이 담
 
 ## Conventions
 
-- **빌드는 swiftc, SPM 아님**: 의존성 추가 불가 — 시스템 프레임워크(AppKit/SwiftUI/CoreGraphics/ApplicationServices/ServiceManagement)만.
+- **빌드는 swiftc, SPM 아님**: 의존성 추가 불가 — 시스템 프레임워크(AppKit/SwiftUI/CoreGraphics/ScreenCaptureKit/ApplicationServices/ServiceManagement)만.
 - **로컬라이즈는 `L10n.swift` 의 dict 에 직접**: 새 문자열은 `en`·`ko` **두 dict 모두**에 키 추가하고 `static var` 접근자 정의. 언어 전환은 `SettingsView` 가 `.id(langRefresh)` UUID 를 갈아 SwiftUI 뷰 강제 리프레시(재시작 불필요).
 - **설정은 `AppState` 의 `@AppStorage`**: 제외 앱 목록은 콤마 구분 문자열을 `Set<String>` 으로 캐시(`cachedExcludedBundleIDs`).
 - **디버그 로깅은 `dpLog()`**: subsystem `com.dockpeek.app`, `os.log` info 레벨. `Makefile` 은 `-D DEBUG` 를 넘기지 않으므로 `#if DEBUG`(`print` 병행) 분기는 swiftc 빌드에서 컴파일되지 않는다(XcodeGen Debug 구성에서만). 보는 법: `/usr/bin/log stream --level info --predicate 'subsystem == "com.dockpeek.app"'`(지난 기록은 `/usr/bin/log show --last 10m --info …`). zsh 에선 `log` 가 builtin 이라 **전체 경로로** 불러야 한다.
@@ -100,12 +101,12 @@ hover 경로는 event tap 과 별개로 `AppDelegate` 의 adaptive 폴링이 담
 - **`make dev` 안 쓰고 재설치/`brew upgrade` 하면 권한 날아감**: CRITICAL RULES 참고.
 - **좌표 변환은 primary 높이로만**: per-screen 높이로 바꾸면 멀티모니터에서 미리보기/오버레이 위치가 틀어진다. → [architecture.md](docs/claude/architecture.md)
 - **커서는 절대 움직이지 않는다 (load-bearing 원칙)**: `CGWarpMouseCursorPosition` 이나 보이는 synthetic 마우스 이벤트 금지. 현재 코드에 위반은 없다 — 예전 "새 창을 primary 로" 기능이 Dock 클릭 때 커서를 primary 로 옮기던 `warpCursorToPrimaryBriefly()` 는 제거했다. **되살리지 말 것.** 새 창 배치는 `appDidLaunch` 의 AX 이동(창이 뜬 뒤 primary 로 옮김)만 쓴다. Dock launch display 도 커서가 아니라 `CGMainDisplayID` 로 잡아야 한다(경험적 검증).
-- **`CGWindowListCreateImage` deprecated(macOS 14+)**: 지금은 동작하나 향후 ScreenCaptureKit 이관 필요. 배포 타깃을 15.0 이상으로 올리면 경고가 아니라 컴파일 오류가 된다. → [private-apis.md](docs/claude/private-apis.md)
+- **ScreenCaptureKit**은 창 목록을 비동기로 조회한다. Dock 클릭 판정은 기존 CG·AX 경로에서 끝내고, 썸네일과 오버레이만 `WindowCapture` 에 요청한다. 첫 호버는 권한 확인 후 0.2초에 준비를 시작하고 0.5초에 대상을 재확인해 표시한다. → [private-apis.md](docs/claude/private-apis.md)
 - **self-signed → 백신 false-positive & Gatekeeper**: 정상이며 의도된 것. private API 를 들어내서 "고치려" 하지 말 것. → [private-apis.md](docs/claude/private-apis.md)
 - **Dock anchor 는 Dock 을 재시작(`killall Dock`)한다**: 토글/방향 변경 시 1회, idempotent. → [architecture.md](docs/claude/architecture.md)
 - **프리뷰 인터랙션 모델은 load-bearing**: hover 프리뷰는 키보드를 잡지 않는다(잡으면 타이핑 freeze 재발) + 좀비 프리뷰 방지 3중 + dwell/속도/오버슈트 dismiss 게이팅 + Dock이 있는 화면의 배율에 맞춰 썸네일 축소, 80pt에서도 넘치면 가로 스크롤 + Dock 을 벗어나면 `lastHoveredBundleID` 초기화. → [preview-ux.md](docs/claude/preview-ux.md)
 - **Dock 재시작은 알림으로 못 잡는다**: `NSWorkspace.didLaunchApplicationNotification` 은 Dock 같은 accessory 프로세스엔 오지 않는다. `DockAXInspector` 는 hit-test 전에 `NSRunningApplication.isTerminated` 로 Dock 교체를 감지해 AX 참조를 다시 잡는다 — 이 확인을 빼면 Dock 재시작(우리 Dock anchor 토글 포함) 뒤 프리뷰가 앱 재시작 전까지 전부 죽는다. → [architecture.md](docs/claude/architecture.md)
-- **썸네일 캐시는 축소본만**: 창 원본은 캐시에 넣지 않는다. `HighlightOverlay` 원본과 카드 썸네일은 `WindowManager.captureQueue` 하나를 공유해 앱 전환 중에도 동시 실행을 두 건으로 유지한다. → [architecture.md](docs/claude/architecture.md)
+- **썸네일 캐시는 축소본만**: 창 원본은 캐시에 넣지 않는다. `HighlightOverlay` 원본과 카드 썸네일은 `WindowManager` 의 동시 실행 한도를 공유한다. 앱 전환 중에도 진행 중인 캡처는 최대 두 건이다. → [architecture.md](docs/claude/architecture.md)
 - **README 의 "Force Primary Display"**: 설정 토글 없이 always-on 인 기능이다(`AppDelegate.appDidLaunch`). 새로 **실행된** 앱의 첫 창만 뜬 뒤에 primary 로 옮긴다 — 이미 실행 중인 앱이 새로 여는 창은 대상이 아니다. 코드를 진실의 원천으로.
 
 # 추가 문서 (docs/claude/)
@@ -119,6 +120,6 @@ hover 경로는 event tap 과 별개로 `AppDelegate` 의 adaptive 폴링이 담
 - [docs/claude/release.md](docs/claude/release.md) — **릴리스 런북**. UpdateChecker 자가업데이트(폴링→unzip→`codesign --verify`→교체→relaunch), 버전 bump 2곳·`make dist`·`gh release`·Homebrew cask 갱신·해시 검증, 함정(stale cask·`brew upgrade` 권한 소실·self-signed), 체크리스트. 새 버전 배포할 때.
 - [docs/claude/event-tap-safety.md](docs/claude/event-tap-safety.md) — **입력 freeze 방지**(load-bearing). session-level `CGEventTap` 의 위험, 3중 방어(background watchdog 0.5s·C 콜백 재확인·30s monitor), `emergencyInvalidateTap` 스레드 안전성, 검증 절차. event tap 코드 만지기 전 필독.
 - [docs/claude/architecture.md](docs/claude/architecture.md) — **클릭/hover→미리보기 파이프라인**. 파일 교차 흐름, 수동 `NSApplication` 구동, hover 폴링, 좌표계(primary 높이) 함정, 캐싱 레이어, 창 enumeration 교차필터, Dock anchor 서브시스템, 보조 유틸. 흐름 따라가거나 새 단계 끼울 때.
-- [docs/claude/private-apis.md](docs/claude/private-apis.md) — **fragile 코어**. `WindowManager` 가 런타임 로드하는 private/deprecated API(SkyLight `_SLPSSetFront…`·`_AXUIElementGetWindow`·`GetProcessForPID`·`CGWindowListCreateImage`), 창 동작별 구현(활성화/닫기/스냅/캡처), enumeration 교차필터, AV false-positive 근거. 창 제어·캡처 만지거나 보안경고 답할 때.
+- [docs/claude/private-apis.md](docs/claude/private-apis.md) — **fragile 코어**. `WindowManager` 가 런타임 로드하는 private API(SkyLight `_SLPSSetFront…`·`_AXUIElementGetWindow`·`GetProcessForPID`), ScreenCaptureKit, 창 동작별 구현(활성화/닫기/스냅/캡처), enumeration 교차필터, AV false-positive 근거. 창 제어·캡처 만지거나 보안경고 답할 때.
 - [docs/claude/verification.md](docs/claude/verification.md) — **검증 도구**. `make test`(헤드리스 검사)·`make e2e`(실제 커서, stand-in 앱 대상) 가 다루는 것과 못 다루는 것, 릴리스 빌드 검증 절차, 손 떼기·간섭 감지. 프리뷰 경로를 고쳤거나 릴리스 직전에.
 - [docs/claude/preview-ux.md](docs/claude/preview-ux.md) — **미리보기 인터랙션 모델**(load-bearing). hover 게이팅(속도/dwell/브라우징·active 폴링 게이트), dismiss 모델(위 오버슈트 즉시·옆아래 0.3s), hover non-key 원칙, 좀비 방지 3중, 패널 재사용 `fittingSize` 함정. 미리보기 등장/전환/dismiss·키보드 네비 만질 때.
