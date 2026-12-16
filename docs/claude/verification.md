@@ -4,17 +4,23 @@
 
 자동 검증은 두 층이다. 둘 다 SwiftPM 없이 `Makefile` 이 `swiftc` 로 빌드한다. 산출물은 `build/` 아래라 git 에 안 잡힌다.
 
-## make test: 순수 로직
+## make test 헤드리스 검사
 
 `Tests/Checks.swift` 를 앱 소스 전체(진입점 `DockPeekApp.swift` 제외)와 함께 컴파일해 실행한다. 권한·UI·커서 없이 수 초에 끝난다.
 
 | 검사 | 대상 |
 |---|---|
 | 버전 비교 | `UpdateChecker.compareVersions` (자가 업데이트 안내 여부를 결정) |
+| 빠른 이동과 정지 | `HoverSampler` 의 첫 진입, 앱 간 전환, 정지 후 한 번만 재검사, 실제 폴링 간격과 Dock 위치 변경 |
+| 썸네일 전달 | `WindowManager.loadThumbnails` 의 첫 성공 즉시 전달, 느린 창과 실패한 창 처리, 패널 종료 및 캐시가 모두 있는 앱으로 전환할 때 취소 |
 | 썸네일 축소 | `WindowManager.downscale` (픽셀·포인트 크기, 업스케일 금지, 색공간 유지, fallback) |
-| 카드 줄 맞춤 | `PreviewMetrics.rowWidth` / `fittedThumbnailSize` |
+| 빠른 전환 | 이전 캡처가 끝나기 전 동시 실행 상한 유지, 대기 중이던 창 건너뛰기, 늦은 마지막 캡처와 콜백 해제 |
+| 확대 미리보기 | 같은 창으로 되돌아올 때 이전 요청 무시, 오버레이 종료 시 전달 취소 |
+| 화면별 썸네일 | 1배·2배 렌더링 크기, 배율을 바꿨을 때 캐시 재사용 방향 |
+| 카드 줄 맞춤 | `PreviewMetrics.rowWidth` / `fittedThumbnailSize` / `scrollWidth`. 화면 폭 1024~4096pt에서 1~60개 창의 축소 및 스크롤 전환 |
 | L10n 키 일치 | `en`·`ko` dict 키 집합과 `s("…")` 접근자 키 |
 
+- 썸네일 전달 검사는 화면 캡처만 테스트 이미지로 대체한다. 축소와 비동기 전달, 캐시 갱신은 앱과 같은 코드를 실행한다.
 - L10n 검사는 dict 가 `private` 이라 **소스 파일을 읽어서** 한다. 그래서 레포 루트에서 실행해야 한다(`make test` 는 그렇게 돈다).
 - 새 순수 함수를 만들면 여기에 검사를 더한다. Dock·권한·창이 필요한 건 e2e 로 보낸다.
 

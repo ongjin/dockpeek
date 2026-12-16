@@ -70,7 +70,7 @@ DockPeek requires two system permissions:
 2. Click the menubar icon for a menu (Settings, About, Quit)
 3. Click any Dock icon for an app with 2+ windows
 4. A preview panel pops up with thumbnails of all windows
-5. Click a thumbnail to switch to that window
+5. Click a thumbnail to switch to that window. If the cards are wider than the screen, scroll horizontally or use the arrow keys in a click preview.
 6. Hover a thumbnail to see a live preview overlay at the window's actual position
 7. Click the X button to close a window right from the panel
 8. Use arrow keys (←→) to navigate, Enter to activate, Esc to dismiss
@@ -109,7 +109,7 @@ Click the menubar icon → **Settings...** (or press **Cmd+,**) to open the sett
 1. A `CGEventTap` (session-level) intercepts global left-click events
 2. A fast geometric check determines if the click is in the Dock area
 3. Accessibility API identifies which app icon was clicked
-4. Window list and thumbnails are captured via `CGWindowListCreateImage`
+4. DockPeek checks on-screen windows against Accessibility and shows cached thumbnails immediately. It captures up to two missing thumbnails at a time with `CGWindowListCreateImage` and fills the cards as results arrive.
 5. A floating preview panel is displayed with keyboard navigation and snap controls
 6. Selecting a window activates it via the SkyLight private API (same approach as AltTab)
 7. A background watchdog monitors accessibility permission to prevent system freezes if revoked
@@ -125,6 +125,7 @@ DockPeek/
 │   └── AppState.swift             # User settings (ObservableObject)
 ├── Core/
 │   ├── EventTapManager.swift      # CGEventTap for global click interception
+│   ├── HoverSampler.swift         # Cursor speed and settling over a Dock icon
 │   ├── DockAXInspector.swift      # Accessibility hit-test for Dock icons
 │   ├── WindowManager.swift        # Window enumeration, thumbnails, activation
 │   ├── AccessibilityManager.swift # Permission check & prompt

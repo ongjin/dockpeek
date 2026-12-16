@@ -51,11 +51,12 @@ enum SnapPosition { case left, right, fill }
 
 final class WindowManager {
 
-    /// A downscaled capture, tagged with the size it was rendered for so a
-    /// changed thumbnail-size setting doesn't reuse a bitmap of the wrong size.
+    /// Match the card size in points. A Retina bitmap can serve a 1x display,
+    /// but moving a 1x preview to Retina requires a fresh capture.
     private struct CachedThumbnail {
         let image: NSImage
         let maxSize: CGFloat
+        let scale: CGFloat
         let timestamp: Date
     }
 
@@ -65,11 +66,26 @@ final class WindowManager {
     private let extendedCacheTTL: TimeInterval = 10.0
     private var cachePurgeTask: DispatchWorkItem?
 
+    // An in-flight WindowServer call can't be cancelled. Share the limit across
+    // previews and overlays, including work from a previous preview still running.
+    private let captureQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    // CoreGraphics needs a full-frame scratch buffer for high-quality scaling.
+    // Overlap the next capture with the draw, but never allocate two such buffers.
+    private let drawLock = NSLock()
+    private var thumbnailBatch: ThumbnailBatch?
+    private var overlayCapture: BlockOperation?
+
     /// Whether preview panel is currently visible — set by AppDelegate to extend cache TTL.
     /// Hiding the preview schedules a purge so captures don't stay in memory while idle.
     var isPreviewVisible = false {
         didSet {
             guard oldValue, !isPreviewVisible else { return }
+            cancelCaptures()
             scheduleCachePurge()
         }
     }
@@ -100,7 +116,7 @@ final class WindowManager {
 
     /// Latest CGWindowListCopyWindowInfo snapshot. The list is system-wide, so one
     /// entry serves every pid — keying it per pid kept a full copy per app forever.
-    private var windowListCache: (list: [[String: Any]], timestamp: Date)?
+    private var windowListCache: (list: [[String: Any]], options: CGWindowListOption, timestamp: Date)?
     private let windowListCacheTTL: TimeInterval = 0.5
 
     /// AX window IDs cache: pid → (ids, timestamp)
@@ -121,20 +137,21 @@ final class WindowManager {
     func windowsForApp(pid: pid_t, includeMinimized: Bool = false) -> [WindowInfo] {
         scheduleCachePurge()
 
+        let options: CGWindowListOption = includeMinimized
+            ? [.optionAll, .excludeDesktopElements]
+            : [.optionOnScreenOnly, .excludeDesktopElements]
         let list: [[String: Any]]
         let now = Date()
-        if let cached = windowListCache,
+        if let cached = windowListCache, cached.options == options,
            now.timeIntervalSince(cached.timestamp) < windowListCacheTTL {
             list = cached.list
         } else {
-            guard let fetched = CGWindowListCopyWindowInfo(
-                [.optionAll, .excludeDesktopElements], kCGNullWindowID
-            ) as? [[String: Any]] else {
+            guard let fetched = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
                 dpLog("CGWindowListCopyWindowInfo failed")
                 return []
             }
             list = fetched
-            windowListCache = (fetched, now)
+            windowListCache = (fetched, options, now)
         }
 
         var windows: [WindowInfo] = []
@@ -173,7 +190,7 @@ final class WindowManager {
         // Cross-reference with AX windows to filter out overlays/helper windows.
         // AX kAXWindowsAttribute only returns "real" user-facing windows,
         // excluding Chrome translation bars, tooltips, popovers, etc.
-        let axIDs = axWindowIDs(for: pid)
+        let axIDs = windows.isEmpty ? [] : axWindowIDs(for: pid)
         if !axIDs.isEmpty {
             let before = windows.count
             windows = windows.filter { axIDs.contains($0.id) }
@@ -251,49 +268,82 @@ final class WindowManager {
     }
 
     /// Fresh cached thumbnail for a window, if any. Main thread only.
-    func cachedThumbnail(for windowID: CGWindowID, maxSize: CGFloat) -> NSImage? {
+    func cachedThumbnail(for windowID: CGWindowID, maxSize: CGFloat, scale: CGFloat) -> NSImage? {
         guard let cached = thumbnailCache[windowID],
-              cached.maxSize == maxSize,
+              cached.maxSize == maxSize, cached.scale >= scale,
               Date().timeIntervalSince(cached.timestamp) < thumbnailTTL else { return nil }
         return cached.image
     }
 
-    /// Capture and downscale thumbnails off the main thread, cache them, then
-    /// deliver the ones that succeeded on the main thread.
+    /// A new preview supersedes the previous one, even if every card is cached.
+    /// Deliver the first success immediately, then batch updates so the hosting
+    /// view doesn't have to rebuild the whole row for every capture.
     func loadThumbnails(
         for windowIDs: [CGWindowID],
         maxSize: CGFloat,
+        scale: CGFloat,
+        capture: @escaping (CGWindowID) -> CGImage? = WindowManager.captureImage,
         completion: @escaping ([CGWindowID: NSImage]) -> Void
     ) {
-        let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+        cancelCaptures()
+        guard !windowIDs.isEmpty else { return }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var thumbnails: [CGWindowID: NSImage] = [:]
-            for windowID in windowIDs {
-                guard let capture = Self.captureImage(windowID: windowID) else {
-                    dpLog("Thumbnail capture failed for window \(windowID)")
-                    continue
+        let batch = ThumbnailBatch(count: windowIDs.count) { [weak self] images in
+            self?.storeThumbnails(images, maxSize: maxSize, scale: scale)
+            completion(images)
+        }
+        thumbnailBatch = batch
+        for id in windowIDs {
+            captureQueue.addOperation { [weak batch, drawLock] in
+                guard batch != nil else { return }
+                let thumbnail = autoreleasepool { () -> NSImage? in
+                    guard let image = capture(id) else { return nil }
+                    return drawLock.withLock {
+                        guard batch != nil else { return nil }
+                        return Self.downscale(image, maxSize: maxSize, scale: scale)
+                    }
                 }
-                thumbnails[windowID] = Self.downscale(capture, maxSize: maxSize, scale: scale)
-            }
-
-            let captured = thumbnails
-            DispatchQueue.main.async {
-                self?.storeThumbnails(captured, maxSize: maxSize)
-                completion(captured)
+                DispatchQueue.main.async { [weak batch] in
+                    batch?.receive(thumbnail, for: id)
+                }
             }
         }
     }
 
-    /// Capture a window at full size for the highlight overlay. Not cached — the
-    /// overlay shows one window at a time and drops the image when it hides.
-    func captureFullImage(windowID: CGWindowID, completion: @escaping (NSImage?) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let image = Self.captureImage(windowID: windowID).map {
-                NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+    private func cancelCaptures() {
+        thumbnailBatch?.cancel()
+        thumbnailBatch = nil
+        cancelFullImage()
+        captureQueue.cancelAllOperations()
+    }
+
+    /// Give the hovered card priority over queued thumbnails. A previous
+    /// request may finish after the user leaves and returns to the same ID.
+    func captureFullImage(
+        windowID: CGWindowID,
+        capture: @escaping (CGWindowID) -> CGImage? = WindowManager.captureImage,
+        completion: @escaping (NSImage?) -> Void
+    ) {
+        cancelFullImage()
+        let operation = BlockOperation()
+        operation.queuePriority = .veryHigh
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
+            let image = capture(windowID)
+            guard !operation.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.overlayCapture === operation else { return }
+                self.overlayCapture = nil
+                completion(image.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) })
             }
-            DispatchQueue.main.async { completion(image) }
         }
+        overlayCapture = operation
+        captureQueue.addOperation(operation)
+    }
+
+    func cancelFullImage() {
+        overlayCapture?.cancel()
+        overlayCapture = nil
     }
 
     /// Capture a window's contents at nominal (1x) resolution. Thread-safe.
@@ -320,15 +370,14 @@ final class WindowManager {
         let pixelWidth = max(1, Int((w * ratio).rounded()))
         let pixelHeight = max(1, Int((h * ratio).rounded()))
 
+        // A grayscale or indexed capture cannot back a four-channel context.
+        // Convert to RGB while shrinking so the cache never pins the original.
+        let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+            bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else {
-            // Unsupported color space — keep the capture as-is rather than lose the thumbnail.
-            return NSImage(cgImage: image, size: pointSize)
-        }
+        ) else { return nil }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
@@ -336,12 +385,12 @@ final class WindowManager {
         return NSImage(cgImage: scaled, size: pointSize)
     }
 
-    private func storeThumbnails(_ thumbnails: [CGWindowID: NSImage], maxSize: CGFloat) {
+    private func storeThumbnails(_ thumbnails: [CGWindowID: NSImage], maxSize: CGFloat, scale: CGFloat) {
         let now = Date()
         let ttl = thumbnailTTL
         thumbnailCache = thumbnailCache.filter { now.timeIntervalSince($0.value.timestamp) < ttl }
         for (windowID, image) in thumbnails {
-            thumbnailCache[windowID] = CachedThumbnail(image: image, maxSize: maxSize, timestamp: now)
+            thumbnailCache[windowID] = CachedThumbnail(image: image, maxSize: maxSize, scale: scale, timestamp: now)
         }
 
         // A capture that lands after the preview closed would otherwise linger.
@@ -565,4 +614,48 @@ final class WindowManager {
         dpLog("Snapped window \(windowID) to \(position)")
     }
 
+}
+
+/// Main-thread delivery for one preview. The timer is independent of the
+/// capture queue so a stalled window can't hold already finished cards.
+private final class ThumbnailBatch {
+    private static let interval: TimeInterval = 1.0 / 30
+    private var remaining: Int
+    private var pending: [CGWindowID: NSImage] = [:]
+    private var sentFirst = false
+    private var deliver: (([CGWindowID: NSImage]) -> Void)?
+
+    init(count: Int, deliver: @escaping ([CGWindowID: NSImage]) -> Void) {
+        remaining = count
+        self.deliver = deliver
+    }
+
+    func cancel() {
+        deliver = nil
+    }
+
+    func receive(_ image: NSImage?, for id: CGWindowID) {
+        remaining -= 1
+        defer { if remaining == 0 { deliver = nil } }
+        let wasEmpty = pending.isEmpty
+        if image == nil { dpLog("Thumbnail capture failed for window \(id)") }
+        pending[id] = image
+        guard !pending.isEmpty else { return }
+
+        if !sentFirst || remaining == 0 {
+            flush()
+        } else if wasEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interval) { [weak self] in
+                self?.flush()
+            }
+        }
+    }
+
+    private func flush() {
+        guard !pending.isEmpty else { return }
+        sentFirst = true
+        let batch = pending
+        pending.removeAll()
+        deliver?(batch)
+    }
 }

@@ -408,18 +408,21 @@ func rowWidth(cards: Int, thumbnail: CGFloat) -> CGFloat {
 /// Thumbnail size DockPeek should use: the setting, or smaller when the row would not fit the
 /// screen (mirrors PreviewMetrics.fittedThumbnailSize).
 let screenFrame = visibleFrame(at: A.center)
-let thumbnail: CGFloat = {
-    let available = screenFrame.width - Layout.screenMargin * 2
-    let cards = CGFloat(A.windows.count)
-    guard rowWidth(cards: A.windows.count, thumbnail: preferredThumbnail) > available else { return preferredThumbnail }
+let availableWidth = screenFrame.width - Layout.screenMargin * 2
 
-    let perCard = (available - Layout.outerPadding * 2 - (cards - 1) * Layout.cardSpacing) / cards - Layout.cardPadding * 2
+func fittedThumbnail(cards count: Int) -> CGFloat {
+    guard rowWidth(cards: count, thumbnail: preferredThumbnail) > availableWidth else { return preferredThumbnail }
+    let cards = CGFloat(count)
+    let perCard = (availableWidth - Layout.outerPadding * 2 - (cards - 1) * Layout.cardSpacing) / cards - Layout.cardPadding * 2
     return max(Layout.minThumbnail, perCard.rounded(.down))
-}()
+}
+let thumbnail = fittedThumbnail(cards: A.windows.count)
 let cardWidth = thumbnail + Layout.cardPadding * 2
 let thumbnailHeight = thumbnail * Layout.thumbnailAspect
 
-func panelWidth(cards: Int) -> CGFloat { rowWidth(cards: cards, thumbnail: thumbnail) }
+func panelWidth(cards: Int) -> CGFloat {
+    min(availableWidth, rowWidth(cards: cards, thumbnail: fittedThumbnail(cards: cards)))
+}
 
 func cardPoint(_ index: Int, in panelFrame: CGRect) -> CGPoint {
     CGPoint(x: panelFrame.minX + Layout.outerPadding + CGFloat(index) * (cardWidth + Layout.cardSpacing) + cardWidth / 2,

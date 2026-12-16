@@ -27,12 +27,14 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
     private var storedOnSnap: ((WindowInfo, SnapPosition) -> Void)?
     private var storedOnDismiss: (() -> Void)?
     private var storedOnHoverWindow: ((WindowInfo?) -> Void)?
-    private var storedThumbnailSize: CGFloat = 200
+    private var storedMetrics: PreviewMetrics?
     private var storedShowTitles = true
     private var storedBackgroundOpacity: CGFloat = 0.9
     private var storedUseAccentTint = true
     private var dismissGeneration = 0
     private var isDismissing = false
+    /// AppKit still reports isVisible during the fade-out.
+    var isPresenting: Bool { isVisible && !isDismissing }
 
     /// Gap kept between the panel and the Dock edge it sits against.
     private static let dockGap: CGFloat = 8
@@ -65,7 +67,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
 
     func showPreview(
         windows: [WindowInfo],
-        thumbnailSize: CGFloat,
+        metrics: PreviewMetrics,
         showTitles: Bool,
         backgroundOpacity: CGFloat,
         useAccentTint: Bool,
@@ -82,7 +84,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         // A panel mid fade-out still reports isVisible, but its alpha is heading
         // to 0 — reusing it would leave an invisible panel that eats clicks.
         // Take the fresh path instead, which fades in from 0 again.
-        let isReusing = reuse && isVisible && !isDismissing
+        let isReusing = reuse && isPresenting
         isDismissing = false
         storedWindows = windows
         storedOnSelect = onSelect
@@ -90,7 +92,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         storedOnSnap = onSnap
         storedOnDismiss = onDismiss
         storedOnHoverWindow = onHoverWindow
-        storedThumbnailSize = thumbnailSize
+        storedMetrics = metrics
         storedShowTitles = showTitles
         storedBackgroundOpacity = backgroundOpacity
         storedUseAccentTint = useAccentTint
@@ -98,7 +100,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
 
         let content = PreviewContentView(
             windows: windows,
-            thumbnailSize: thumbnailSize,
+            metrics: metrics,
             showTitles: showTitles,
             backgroundOpacity: backgroundOpacity,
             useAccentTint: useAccentTint,
@@ -157,7 +159,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
     /// that are no longer shown (card closed, or the panel moved on to another
     /// app) are ignored, so a stale capture can't replace the current content.
     func updateThumbnails(_ thumbnails: [CGWindowID: NSImage]) {
-        guard isVisible,
+        guard isVisible, let metrics = storedMetrics,
               let onSelect = storedOnSelect,
               let onClose = storedOnClose,
               let onSnap = storedOnSnap,
@@ -176,7 +178,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         storedWindows = windows
         let content = PreviewContentView(
             windows: windows,
-            thumbnailSize: storedThumbnailSize,
+            metrics: metrics,
             showTitles: storedShowTitles,
             backgroundOpacity: storedBackgroundOpacity,
             useAccentTint: storedUseAccentTint,
@@ -197,7 +199,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
     /// only when the last window is closed — a single remaining window stays
     /// visible so the user can still inspect or activate it.
     func removeWindow(id: CGWindowID) {
-        guard isVisible,
+        guard isVisible, let metrics = storedMetrics,
               let onSelect = storedOnSelect,
               let onClose = storedOnClose,
               let onSnap = storedOnSnap,
@@ -219,7 +221,7 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
 
         let content = PreviewContentView(
             windows: filtered,
-            thumbnailSize: storedThumbnailSize,
+            metrics: metrics,
             showTitles: storedShowTitles,
             backgroundOpacity: storedBackgroundOpacity,
             useAccentTint: storedUseAccentTint,
@@ -267,12 +269,13 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         // A keyboard-grabbing (click) preview lost key focus — e.g. user opened
         // our own Settings window. Dismiss it. Guarded against the re-entrant
         // resignKey that our own orderOut() fires during teardown.
-        guard isVisible, !isDismissing else { return }
+        guard isPresenting else { return }
         storedOnDismiss?()
     }
 
     private func clearStoredState() {
         storedWindows = []
+        storedMetrics = nil
         storedOnSelect = nil
         storedOnClose = nil
         storedOnSnap = nil
@@ -283,13 +286,12 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
 
     // MARK: - Positioning
 
-    /// Thumbnail size to use for `count` cards near a Dock point: the preferred size, or smaller
-    /// when the row would otherwise run past the edges of that screen.
-    func fittedThumbnailSize(_ preferred: CGFloat, count: Int, near point: CGPoint) -> CGFloat {
-        guard let screen = screenForCGPoint(point) else { return preferred }
-
-        let available = screen.visibleFrame.width - Self.dockGap * 2
-        return PreviewMetrics.fittedThumbnailSize(preferred: preferred, count: count, available: available)
+    /// Use the display containing the Dock icon for both the row width and bitmap scale.
+    func previewMetrics(_ preferred: CGFloat, count: Int, near point: CGPoint) -> PreviewMetrics {
+        let screen = screenForCGPoint(point)
+        let width = screen?.visibleFrame.width ?? .greatestFiniteMagnitude
+        return PreviewMetrics(preferred: preferred, count: count, available: width - Self.dockGap * 2,
+                              scale: screen?.backingScaleFactor ?? 2)
     }
 
     private func calculateFrame(size: NSSize, nearPoint: CGPoint) -> NSRect {

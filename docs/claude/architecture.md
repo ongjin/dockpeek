@@ -17,11 +17,11 @@ SwiftUI `App` 라이프사이클이 아니라 **수동 `NSApplication` 구동**�
 3. **`DockAXInspector`** — `com.apple.dock` 의 `AXUIElement` 에 `AXUIElementCopyElementAtPosition` 으로 hit-test → 부모로 올라가며 `AXDockItem` 찾고 `AXApplicationDockItem` 인지 확인 → `kAXURLAttribute` 에서 bundle ID, 거기서 `NSRunningApplication` → pid 해석(이름/AX 속성 fallback). **Dock 재시작 자가 복구**: Dock 은 재시작되면 PID 가 바뀌어 옛 AX 참조가 죽는다. `appAtPoint` 가 매번 `dockApp.isTerminated` 를 확인해 참조를 다시 잡는다(`NSWorkspace` 실행 알림은 Dock 같은 accessory 프로세스엔 안 온다 — 알림 기반으로 바꾸지 말 것).
 4. **`WindowManager`** — 시스템에서 가장 fragile 하고 핵심. 창 enumeration·활성화·캡처. 상세는 [private-apis.md](private-apis.md).
 5. **`PreviewPanel`** (non-activating `NSPanel`, `.borderless + .nonactivatingPanel`, level `.popUpMenu`)가 `PreviewContentView`(SwiftUI 썸네일 그리드)를 호스팅. 키보드 네비(←→/Enter/Esc)는 panel 의 local event monitor 가 처리 — **클릭으로 띄운 프리뷰만** key. 콜백 5종(`onSelect`/`onClose`/`onSnap`/`onDismiss`/`onHoverWindow`)으로 `AppDelegate` 와 통신. 인터랙션 모델 상세는 [preview-ux.md](preview-ux.md).
-6. **`HighlightOverlay`** — 썸네일 hover 시 **실제 창 위치**에 반투명 borderless 윈도(캡처 이미지 + 강조 테두리)를 띄워 어느 창인지 알려준다. 카드 썸네일(축소본)로 즉시 띄운 뒤, `WindowManager.captureFullImage` 가 백그라운드에서 받은 원본 크기 캡처로 `updateImage` 교체한다(창 ID 가 그대로일 때만). 원본은 캐시하지 않고 오버레이가 사라지면 같이 해제된다.
+6. **`HighlightOverlay`** 는 선택한 카드의 썸네일을 실제 창 위치에 먼저 보여 준다. `WindowManager.captureFullImage` 는 대기 중인 썸네일보다 우선해 원본을 가져온다. 다른 카드로 옮기거나 오버레이를 닫으면 이전 요청을 취소한다. 같은 창으로 돌아와도 예전 이미지가 덮어쓰지 않도록 요청의 동일성과 창 ID를 모두 확인한다. 원본은 캐시하지 않는다.
 
 ## Hover 경로 (event tap 과 별개)
 
-`AppDelegate` 가 adaptive `DispatchSourceTimer`(`.main` 큐)로 `NSEvent.mouseLocation` 을 폴링한다(`pollMousePosition`). idle 4Hz(`idlePollInterval` 0.25s), Dock 근처/패널 표시 중/dwell 예약 중엔 ~15Hz(`activePollInterval` 0.066s)로 가속. 마우스가 안 움직이고 Dock-영역 상태도 그대로면 처리를 건너뛴다. hover 로도 클릭 없이 미리보기를 띄울 수 있다. idle 틱에는 leeway(주기의 20%)를 줘 시스템이 wakeup 을 묶게 하고, active 틱은 leeway 0 으로 정밀하게 둔다. **디스플레이가 꺼지면**(`screensDidSleep`) 5s 주기(`asleepPollInterval`)로 늦추되 타이머를 멈추진 않는다 — 각 틱이 `CGDisplayIsAsleep` 을 직접 확인하므로 wake 알림을 놓쳐도 수 초 안에 복귀한다. 게이팅/dismiss 규칙은 [preview-ux.md](preview-ux.md).
+`AppDelegate` 가 adaptive `DispatchSourceTimer`(`.main` 큐)로 `NSEvent.mouseLocation` 을 폴링한다(`pollMousePosition`). idle 4Hz(`idlePollInterval` 0.25s), Dock 근처/패널 표시 중/dwell 예약 중엔 ~15Hz(`activePollInterval` 0.066s)로 가속. `HoverSampler` 는 빠르게 이동해 Dock 위에 멈춘 첫 틱에 한 번 더 확인한다. 이후 커서와 Dock 영역이 그대로면 처리를 건너뛴다. hover 로도 클릭 없이 미리보기를 띄울 수 있다. idle 틱에는 leeway(주기의 20%)를 줘 시스템이 wakeup 을 묶게 하고, active 틱은 leeway 0 으로 정밀하게 둔다. **디스플레이가 꺼지면**(`screensDidSleep`) 5s 주기(`asleepPollInterval`)로 늦추되 타이머를 멈추진 않는다 — 각 틱이 `CGDisplayIsAsleep` 을 직접 확인하므로 wake 알림을 놓쳐도 수 초 안에 복귀한다. 게이팅/dismiss 규칙은 [preview-ux.md](preview-ux.md).
 
 ## 좌표계 함정 (전반에 깔림)
 
@@ -31,13 +31,21 @@ CG(좌상단 원점) vs Cocoa(좌하단 원점) 변환이 도처에 있는데, *
 
 | 위치 | 캐시 | TTL |
 |---|---|---|
-| `WindowManager` | thumbnailCache — **표시 크기로 축소한 비트맵**(렌더한 `maxSize` 태그 포함) | 5s (패널 열려있으면 10s, `isPreviewVisible`) |
-| `WindowManager` | windowListCache (`CGWindowListCopyWindowInfo` 결과) — 시스템 전체 목록이라 **단일 스냅샷**(pid 별 아님) | 0.5s |
+| `WindowManager` | thumbnailCache에 창마다 축소본 하나와 렌더링한 포인트 크기 및 화면 배율을 보관 | 5s (패널 열려있으면 10s, `isPreviewVisible`) |
+| `WindowManager` | windowListCache는 모든 pid가 공유하는 스냅샷 하나만 유지하고 조회 옵션이 바뀌면 교체 | 0.5s |
 | `WindowManager` | axWindowIDsCache (pid 별) | 1s |
 | `AppDelegate` | cachedDockRect | 화면 파라미터 변경 시 갱신(`screenDidChange` → `updateCachedDockRect`). Dock 재시작 자체는 알림이 오지 않지만, Dock 위치·크기가 바뀌면 visibleFrame 이 바뀌어 이 경로를 탄다 |
 | `AppDelegate` | adaptive poll interval + "마우스 안 움직이면 skip" | — |
 
-**캐시 purge**: `WindowManager` 의 세 캐시는 프리뷰가 숨겨진 채 `cacheTTL`(5s) 동안 창 조회가 없으면 전부 비운다(`scheduleCachePurge` — `isPreviewVisible` 이 false 로 바뀔 때와 `windowsForApp` 호출마다 기한 갱신). idle 상태에선 캡처가 메모리에 남지 않는다. 썸네일 캡처·축소는 `loadThumbnails` 가 백그라운드에서 하고 메인에선 캐시 저장과 패널 병합만 한다.
+**캐시 purge**: `WindowManager` 의 세 캐시는 프리뷰가 숨겨진 채 `cacheTTL`(5s) 동안 창 조회가 없으면 전부 비운다(`scheduleCachePurge` — `isPreviewVisible` 이 false 로 바뀔 때와 `windowsForApp` 호출마다 기한 갱신). idle 상태에선 캡처가 메모리에 남지 않는다.
+
+`PreviewPanel.previewMetrics` 는 Dock 아이콘이 있는 화면의 `visibleFrame` 폭과 `backingScaleFactor` 를 함께 사용한다. 200pt 카드는 1배에서 최대 200px, 2배에서 최대 400px로 렌더링한다. 같은 포인트 크기의 2배 캐시는 1배 화면에서 재사용할 수 있다. 1배에서 2배로 옮기면 다시 캡처한다.
+
+`WindowManager` 의 `captureQueue` 는 썸네일과 오버레이를 합쳐 최대 두 작업을 실행한다. 이미 시작한 WindowServer 호출은 취소해도 끝날 때까지 실행되므로 미리보기마다 큐를 새로 만들면 빠른 전환 중 호출이 쌓인다. 새 목록이 전부 캐시에 있어도 `loadThumbnails` 에 빈 목록을 넘겨 이전 요청을 취소한다.
+
+고화질 축소는 4K에서 큰 임시 버퍼를 사용한다. `drawLock` 은 백그라운드 축소만 직렬화한다. 다음 창을 캡처하는 동안 앞선 창을 축소할 수 있고 메인 스레드에서는 이 잠금을 잡지 않는다. 회색조나 인덱스 색상 이미지는 축소할 때 RGB로 변환한다.
+
+`ThumbnailBatch` 는 메인 스레드에서 첫 성공을 즉시 전달한다. 다음 결과는 약 33ms 동안 모아 보내되 마지막 작업이 끝나면 즉시 비운다. 마지막 캡처가 지연돼도 타이머가 이미 준비된 카드를 먼저 전달한다. 취소하거나 마지막 결과를 처리하면 전달 콜백을 해제한다.
 
 > 함정: 캐시에 창 원본 캡처를 넣거나 창 목록을 pid 별로 보관하면 안 된다. 예전 구현이 그랬고, 33일 가동 인스턴스에서 딕셔너리 23,544개(21MB) + 원본 비트맵 약 46MB 가 상주했다.
 
@@ -45,7 +53,7 @@ CG(좌상단 원점) vs Cocoa(좌하단 원점) 변환이 도처에 있는데, *
 
 ## 창 enumeration 의 핵심 트릭
 
-`CGWindowListCopyWindowInfo`(layer 0, alpha>0, 화면상) 결과를 **AX `kAXWindowsAttribute`(subrole `AXStandardWindow`)와 교차 필터**한다 — Chrome 번역 바, 툴팁, 팝오버 같은 helper/overlay 창을 걸러내기 위함. 상세는 [private-apis.md](private-apis.md).
+기본 미리보기는 `CGWindowListCopyWindowInfo` 에 `.optionOnScreenOnly` 를 지정한다. `includeMinimized` 를 켜면 `.optionAll` 로 조회한다. layer 0, alpha>0인 후보가 있을 때만 **AX `kAXWindowsAttribute`(subrole `AXStandardWindow`)와 교차 필터**한다 — Chrome 번역 바, 툴팁, 팝오버 같은 helper/overlay 창을 걸러내기 위함. 상세는 [private-apis.md](private-apis.md).
 
 ## Dock anchor (완전히 독립된 서브시스템)
 

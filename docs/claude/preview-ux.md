@@ -8,8 +8,8 @@
 
 미리보기를 띄울지 결정하는 게이트들:
 
-- **속도 게이트** (`hoverVelocityThreshold` 1200pt/s) — Dock 을 빠르게 가로지르는 패스는 무시. 속도는 `pollMousePosition` 에서 `lastPollMouseLocation` 갱신 *전* 에 계산하고, 게이트는 `lastHoveredBundleID` 변경 *전* 에 배치한다(순서가 중요). 나누는 시간은 명목 주기가 아니라 **직전 틱부터의 실측 경과**(`lastPollTime`)다 — 명목 주기로 나누면 idle→active 전환 틱에서 속도가 약 3.8배 부풀어 첫 hover 가 빠른 패스로 오판된다.
-- **첫 hover 0.5s dwell** (`hoverFirstDelay`) — 패널이 아직 없을 때 첫 등장은 `DispatchWorkItem`(`hoverTimer`)을 0.5s 뒤로 예약. 우발적 스침을 거른다.
+- **속도 게이트** (`HoverSampler.velocityThreshold`, 1200pt/s). 직전 틱과의 실제 시간차로 속도를 판정한다. 빠르게 가로지르는 동안에는 앱을 바꾸지 않는다. Dock에 멈춘 첫 틱은 좌표가 같아도 한 번 더 판정한다. 이 확인을 빼면 아이콘에 빠르게 도착한 뒤 마우스를 다시 움직여야 미리보기가 뜬다.
+- **첫 hover 0.5초 대기** (`hoverFirstDelay`). `hoverTimer` 가 실행되면 예약을 지우고 현재 커서 아래 앱의 PID가 처음과 같은지 확인한다. 마지막 폴링 직후 아이콘을 벗어났거나 대기 중 다른 앱이 활성화됐다면 이전 미리보기를 띄우지 않는다.
 - **브라우징 중 전환은 즉시** — 패널이 이미 떠 있으면(`wasVisible`) dwell 없이 `handleHoverPreview(reuse:true)` 로 내용만 교체. 속도 게이트가 이미 빠른 패스를 막았으므로, 즉시 전환은 의도적인 settle 이동에만 발동 → Windows 식 snappy 감각.
 
 ### 폴링 active 게이트 (잔상 미리보기 방지)
@@ -34,6 +34,8 @@
 
 > hover 가 key 를 잡으면 사용자가 다른 앱에 타이핑을 못 하는 freeze 가 재발한다. **이 구분을 없애지 말 것.** 그래서 키보드 네비(←→/Enter/Esc, `navState.selectedIndex`)는 클릭으로 띄운 프리뷰에만 동작한다.
 
+`PreviewContentView.highlightedID` 가 테두리와 오버레이 대상을 함께 결정한다. 방향키를 쓰면 키보드 선택을 우선하고, 마우스가 카드에 들어오면 그 창으로 전환한다. 뒤늦은 이탈 이벤트는 현재 마우스가 가리키던 창과 일치할 때만 반영한다.
+
 ## 좀비 프리뷰 방지 3중
 
 1. `PreviewPanel` 이 자기 `NSWindowDelegate` 로서 `windowDidResignKey`(클릭 프리뷰가 포커스를 잃으면 닫음).
@@ -44,7 +46,7 @@
 
 다른 Dock 앱으로 hover 가 옮겨가면 dismiss+재페이드 없이 `showPreview(reuse:)` 로 `rootView` 만 교체.
 
-> 함정: **fade-out 중인 패널은 재사용하지 않는다**(`isReusing = reuse && isVisible && !isDismissing`). 애니메이션 dismiss(0.12s) 동안에도 `isVisible` 은 true 라서, 그 사이 재사용하면 alpha 가 0 으로 끝나 보이지 않는 패널이 클릭을 가로챈다. 이 경우엔 새로 띄우는 경로(alpha 0 → fade-in)를 탄다.
+> 함정: **fade-out 중인 패널은 재사용하지 않는다**(`isReusing = reuse && isPresenting`). `isPresenting` 은 닫기 시작하는 순간 false가 되어 썸네일 작업도 취소된다. 애니메이션 dismiss(0.12s) 동안에도 `isVisible` 은 true 라서, 그 사이 재사용하면 alpha 가 0 으로 끝나 보이지 않는 패널이 클릭을 가로챈다. 이 경우엔 새로 띄우는 경로(alpha 0 → fade-in)를 탄다.
 
 > 함정: 늦게 도착한 썸네일은 `updateThumbnails` 가 **창 ID 로 병합**한다. 목록을 통째로 교체하면 그 사이 다른 앱으로 넘어간 패널이 이전 앱 내용으로 덮이거나 닫은 카드가 되살아난다.
 
@@ -54,7 +56,11 @@
 
 `NSHostingView` 는 창을 **콘텐츠 크기로 다시 맞춘다**. 그래서 `setFrame` 에 다른 크기를 줘도 소용없고(예전 800×500 상한은 실제로 적용된 적이 없다), 패널 위치는 `fittingSize` 그대로 계산해야 가운데 정렬·화면 clamp 가 맞는다.
 
-카드 줄이 화면보다 넓어지지 않게 하는 건 썸네일 크기다. `showPreviewForWindows` 가 `PreviewPanel.fittedThumbnailSize(_:count:near:)` 로, 설정 크기에서 `count` 장이 그 화면의 visibleFrame 폭(양쪽 `dockGap` 제외)에 안 들어가면 들어가는 최대 크기로 줄인다(`PreviewMetrics.fittedThumbnailSize`, 하한 `minThumbnailSize` 80pt). 썸네일 캐시는 크기별로 따로 잡힌다.
+패널의 크기는 포인트로 계산한다. `PreviewPanel.previewMetrics` 가 Dock 아이콘이 있는 화면의 `visibleFrame` 에서 양쪽 `dockGap` 을 빼고, `PreviewMetrics.fittedThumbnailSize` 가 그 폭에 들어가는 가장 큰 크기를 구한다. 3840×2160 화면이 2배 배율이면 배치에 쓰는 폭은 1920pt다.
+
+카드를 80pt까지 줄여도 한 줄이 넘치면 `PreviewMetrics.scrollWidth` 가 패널 안쪽 폭을 반환한다. 이때만 가로 스크롤을 켜고, 클릭 프리뷰에서 방향키로 선택한 카드가 보이도록 스크롤한다. 다른 앱으로 바꾸면 스크롤 위치를 초기화한다. 카드를 닫아서 남은 창이 전부 들어가면 스크롤을 없앤다.
+
+썸네일 높이가 65pt 미만이면 닫기 버튼의 확대 효과를 끄고 버튼 간격과 여백을 줄인다. 기존 간격에서는 80pt 폭 카드의 닫기와 왼쪽 정렬 버튼이 세로로 8pt 겹친다.
 
 > 함정: 이 축소가 없으면 창 많은 앱의 카드가 화면 밖으로 나가 선택할 수 없다(창 12개가 2708pt 폭, x 949~3657 로 뜨던 실측). 카드 패딩·간격을 바꾸면 `PreviewMetrics` 한 곳만 고친다. `scripts/e2e.swift` 의 `Layout` 은 그 복사본이라 같이 맞춘다.
 

@@ -4,11 +4,16 @@ import AppKit
 /// displaying the real window content so the user can identify it before clicking.
 final class HighlightOverlay {
 
+    private let windowManager: WindowManager
     private var overlayWindow: NSWindow?
     private weak var imageView: NSImageView?
-    private(set) var currentWindowID: CGWindowID?
+    private var currentWindowID: CGWindowID?
     private var isHiding = false
     private var overlayGeneration = 0
+
+    init(windowManager: WindowManager) {
+        self.windowManager = windowManager
+    }
 
     func show(
         for windowInfo: WindowInfo,
@@ -76,7 +81,7 @@ final class HighlightOverlay {
         container.layer?.borderWidth = 3
 
         // Start from the card thumbnail so the overlay appears instantly;
-        // updateImage() swaps in a full-size capture when one arrives.
+        // swap in a full-size capture when one arrives.
         let imageView = NSImageView(frame: NSRect(origin: .zero, size: cocoaRect.size))
         imageView.image = cachedImage
         imageView.imageScaling = .scaleProportionallyUpOrDown
@@ -105,16 +110,14 @@ final class HighlightOverlay {
         }
 
         overlayWindow = window
-    }
-
-    /// Replace the highlighted window's image with a sharper capture. Ignored if
-    /// the overlay has since moved to another window or been hidden.
-    func updateImage(_ image: NSImage, for windowID: CGWindowID) {
-        guard currentWindowID == windowID else { return }
-        imageView?.image = image
+        windowManager.captureFullImage(windowID: windowInfo.id) { [weak self] image in
+            guard let self, self.currentWindowID == windowInfo.id, let image else { return }
+            self.imageView?.image = image
+        }
     }
 
     func hide() {
+        windowManager.cancelFullImage()
         guard let window = overlayWindow, !isHiding else { return }
         isHiding = true
         currentWindowID = nil

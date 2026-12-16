@@ -1,13 +1,28 @@
 import SwiftUI
 
 /// Layout numbers shared by the card row and the code that sizes thumbnails to fit the screen.
-enum PreviewMetrics {
+struct PreviewMetrics {
     static let outerPadding: CGFloat = 16
     static let cardPadding: CGFloat = 6
     static let cardSpacing: CGFloat = 12
     static let thumbnailAspect: CGFloat = 0.625
-    /// Below this a thumbnail stops being recognizable, so past it the row may overflow.
+    /// Keep cards readable and scroll the row if the minimum won't fit.
     static let minThumbnailSize: CGFloat = 80
+
+    let thumbnailSize: CGFloat
+    let scale: CGFloat
+    let availableWidth: CGFloat
+
+    init(preferred: CGFloat, count: Int, available: CGFloat, scale: CGFloat) {
+        self.thumbnailSize = Self.fittedThumbnailSize(preferred: preferred, count: count, available: available)
+        self.availableWidth = available
+        self.scale = scale
+    }
+
+    func scrollWidth(count: Int) -> CGFloat? {
+        guard Self.rowWidth(count: count, thumbnailSize: thumbnailSize) > availableWidth else { return nil }
+        return availableWidth - Self.outerPadding * 2
+    }
 
     /// Width of a row of `count` cards.
     static func rowWidth(count: Int, thumbnailSize: CGFloat) -> CGFloat {
@@ -29,7 +44,8 @@ enum PreviewMetrics {
 
 struct PreviewContentView: View {
     let windows: [WindowInfo]
-    let thumbnailSize: CGFloat
+    let metrics: PreviewMetrics
+    private var thumbnailSize: CGFloat { metrics.thumbnailSize }
     let showTitles: Bool
     let backgroundOpacity: CGFloat
     let useAccentTint: Bool
@@ -43,39 +59,66 @@ struct PreviewContentView: View {
     @State private var hoveredID: CGWindowID?
     @State private var closeHoveredID: CGWindowID?
 
+    // The normal close button (including its hover effect) and snap bar
+    // together need 65pt of height. Keep their hit areas separate on short cards.
+    private var compactControls: Bool {
+        thumbnailSize * PreviewMetrics.thumbnailAspect < 65
+    }
+
+    private var highlightedID: CGWindowID? {
+        let index = navState.selectedIndex
+        return windows.indices.contains(index) ? windows[index].id : hoveredID
+    }
+
     var body: some View {
+        visibleCards
+            .onChange(of: highlightedID) { _, id in
+                onHoverWindow(windows.first { $0.id == id })
+            }
+            .padding(PreviewMetrics.outerPadding)
+            .background(
+                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+                    .opacity(backgroundOpacity)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.3), radius: 20, y: 8)
+    }
+
+    @ViewBuilder
+    private var visibleCards: some View {
+        if let width = metrics.scrollWidth(count: windows.count) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) { cards }
+                    .frame(width: width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onChange(of: navState.selectedIndex) { _, index in
+                        guard windows.indices.contains(index) else { return }
+                        reader.scrollTo(windows[index].id)
+                    }
+            }
+            .id(windows.first?.ownerPID)
+        } else {
+            cards
+        }
+    }
+
+    private var cards: some View {
         HStack(spacing: PreviewMetrics.cardSpacing) {
-            ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
-                windowCard(window, index: index)
+            ForEach(windows) { window in
+                windowCard(window)
             }
         }
-        .onChange(of: navState.selectedIndex) { _, newIndex in
-            if newIndex >= 0, newIndex < windows.count {
-                onHoverWindow(windows[newIndex])
-            } else {
-                onHoverWindow(nil)
-            }
-        }
-        .padding(PreviewMetrics.outerPadding)
-        .background(
-            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-                .opacity(backgroundOpacity)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.3), radius: 20, y: 8)
     }
 
     // MARK: - Card
 
     @ViewBuilder
-    private func windowCard(_ w: WindowInfo, index: Int) -> some View {
-        let hovered = hoveredID == w.id
-        let keySelected = navState.selectedIndex == index
-        let highlighted = hovered || keySelected
+    private func windowCard(_ w: WindowInfo) -> some View {
+        let highlighted = highlightedID == w.id
 
         VStack(spacing: 4) {
             thumbnailView(w)
@@ -102,27 +145,27 @@ struct PreviewContentView: View {
                                     .font(.system(size: 11, weight: .bold))
                                     .foregroundColor(.white)
                             }
-                            .scaleEffect(closeHovered ? 1.2 : 1.0)
+                            .scaleEffect(closeHovered && !compactControls ? 1.2 : 1.0)
                             .animation(.easeOut(duration: 0.12), value: closeHovered)
                         }
                         .buttonStyle(.plain)
                         .onHover { over in
                             closeHoveredID = over ? w.id : nil
                         }
-                        .padding(6)
+                        .padding(compactControls ? 2 : 6)
                         .transition(.opacity)
                     }
                 }
                 .overlay(alignment: .bottom) {
                     if highlighted {
-                        HStack(spacing: 6) {
+                        HStack(spacing: compactControls ? 2 : 6) {
                             snapButton(icon: "rectangle.lefthalf.filled", position: .left, window: w)
                             snapButton(icon: "rectangle.inset.filled", position: .fill, window: w)
                             snapButton(icon: "rectangle.righthalf.filled", position: .right, window: w)
                         }
-                        .padding(4)
+                        .padding(compactControls ? 2 : 4)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
-                        .padding(.bottom, 6)
+                        .padding(.bottom, compactControls ? 2 : 6)
                         .transition(.opacity)
                     }
                 }
@@ -148,9 +191,12 @@ struct PreviewContentView: View {
                 .fill(highlighted ? Color.white.opacity(0.1) : Color.clear)
         )
         .onHover { over in
-            hoveredID = over ? w.id : nil
-            if over { navState.selectedIndex = -1 }
-            onHoverWindow(over ? w : nil)
+            if over {
+                hoveredID = w.id
+                navState.selectedIndex = -1
+            } else if hoveredID == w.id {
+                hoveredID = nil
+            }
         }
         .onTapGesture { onSelect(w) }
         .accessibilityLabel(w.displayTitle)
@@ -169,7 +215,7 @@ struct PreviewContentView: View {
             Image(systemName: icon)
                 .font(.system(size: 12))
                 .foregroundColor(.white.opacity(0.9))
-                .frame(width: 24, height: 20)
+                .frame(width: compactControls ? 22 : 24, height: 20)
         }
         .buttonStyle(.plain)
     }
