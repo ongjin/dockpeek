@@ -69,6 +69,7 @@ final class WindowManager {
     // These slots stay occupied until ScreenCaptureKit actually returns, even
     // when a newer preview has already cancelled the previous one.
     private struct CaptureJob {
+        let id: CGWindowID
         let image: () async -> NSImage?
         let deliver: (NSImage?) -> Void
     }
@@ -79,13 +80,14 @@ final class WindowManager {
     private var pendingOverlay: CaptureJob?
     private var overlayCapture: CaptureTask?
     private struct ThumbnailRequest: Equatable {
-        let ids: [CGWindowID]
+        let ids: Set<CGWindowID>
         let maxSize: CGFloat
         let scale: CGFloat
     }
     private var preparation: ThumbnailRequest?
     private var thumbnailBatch: ThumbnailBatch?
     private var windowCapture = WindowCapture()
+    private var earlyLookup: (index: WindowCapture.Lookup, start: TimeInterval)?
 
     /// Whether preview panel is currently visible — set by AppDelegate to extend cache TTL.
     /// Hiding the preview schedules a purge so captures don't stay in memory while idle.
@@ -279,6 +281,22 @@ final class WindowManager {
         return ids
     }
 
+    /// Overlap the shareable-window lookup with the approach to the icon.
+    /// One index covers the whole Dock, even when crossing several icons.
+    func primeWindowLookup() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let earlyLookup, now - earlyLookup.start < windowListCacheTTL { return }
+        earlyLookup = (WindowCapture.Lookup(), now)
+        scheduleCachePurge()
+    }
+
+    func useWindowLookup(for windows: [WindowInfo]) {
+        guard let earlyLookup else { return }
+        self.earlyLookup = nil
+        guard ProcessInfo.processInfo.systemUptime - earlyLookup.start < windowListCacheTTL else { return }
+        windowCapture = WindowCapture(lookup: earlyLookup.index, checking: windows)
+    }
+
     // MARK: - Thumbnails
 
     /// Use extended TTL while preview panel is open to reduce redundant captures
@@ -304,7 +322,10 @@ final class WindowManager {
         capture: ((CGWindowID) async -> CGImage?)? = nil,
         completion: @escaping ([CGWindowID: NSImage]) -> Void
     ) -> [CGWindowID: NSImage] {
-        let request = ThumbnailRequest(ids: windowIDs, maxSize: maxSize, scale: scale)
+        let now = Date()
+        let ttl = thumbnailTTL
+        thumbnailCache = thumbnailCache.filter { now.timeIntervalSince($0.value.timestamp) < ttl }
+        let request = ThumbnailRequest(ids: Set(windowIDs), maxSize: maxSize, scale: scale)
         let deliver: ([CGWindowID: NSImage]) -> Void = { [weak self] images in
             self?.storeThumbnails(images, maxSize: maxSize, scale: scale)
             completion(images)
@@ -325,7 +346,7 @@ final class WindowManager {
             await windowCapture.image(for: id, maxPixels: maxSize * scale)
         }
         pendingThumbnails = windowIDs.reversed().map { id in
-            CaptureJob(image: {
+            CaptureJob(id: id, image: {
                 guard !Task.isCancelled, let image = await capture(id), !Task.isCancelled else { return nil }
                 return Self.downscale(image, maxSize: maxSize, scale: scale)
             }, deliver: { [weak batch] in
@@ -382,8 +403,14 @@ final class WindowManager {
         completion: @escaping (NSImage?) -> Void
     ) {
         cancelFullImage()
+        // Mouse or keyboard selection can move ahead of the initial Dock
+        // position. The overlay goes first, then the selected card.
+        if let index = pendingThumbnails.firstIndex(where: { $0.id == windowID }) {
+            let selected = pendingThumbnails.remove(at: index)
+            pendingThumbnails.append(selected)
+        }
         let capture = capture ?? { [windowCapture] id in await windowCapture.image(for: id) }
-        pendingOverlay = CaptureJob(image: {
+        pendingOverlay = CaptureJob(id: windowID, image: {
             guard !Task.isCancelled, let image = await capture(windowID), !Task.isCancelled else { return nil }
             return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         }, deliver: completion)
@@ -433,8 +460,6 @@ final class WindowManager {
 
     private func storeThumbnails(_ thumbnails: [CGWindowID: NSImage], maxSize: CGFloat, scale: CGFloat) {
         let now = Date()
-        let ttl = thumbnailTTL
-        thumbnailCache = thumbnailCache.filter { now.timeIntervalSince($0.value.timestamp) < ttl }
         for (windowID, image) in thumbnails {
             thumbnailCache[windowID] = CachedThumbnail(image: image, maxSize: maxSize, scale: scale, timestamp: now)
         }
@@ -450,6 +475,7 @@ final class WindowManager {
         let task = DispatchWorkItem { [weak self] in
             guard let self, !self.isPreviewVisible else { return }
             self.thumbnailCache.removeAll()
+            self.earlyLookup = nil
             self.windowListCache = nil
             self.axWindowIDsCache.removeAll()
         }
@@ -662,13 +688,10 @@ final class WindowManager {
 
 }
 
-/// Main-thread delivery for one preview. The timer is independent of the
-/// capture queue so a stalled window can't hold already finished cards.
+/// Hold images privately during dwell, then deliver each card as it arrives.
 private final class ThumbnailBatch {
-    private static let interval: TimeInterval = 1.0 / 30
     private var remaining: Int
     private var pending: [CGWindowID: NSImage] = [:]
-    private var sentFirst = false
     private var deliver: (([CGWindowID: NSImage]) -> Void)?
 
     init(count: Int, deliver: (([CGWindowID: NSImage]) -> Void)?) {
@@ -689,25 +712,14 @@ private final class ThumbnailBatch {
     func receive(_ image: NSImage?, for id: CGWindowID) {
         remaining -= 1
         defer { if remaining == 0 { deliver = nil } }
-        let wasEmpty = pending.isEmpty
-        if image == nil { dpLog("Thumbnail capture failed for window \(id)") }
-        pending[id] = image
-        guard deliver != nil, !pending.isEmpty else { return }
-
-        if !sentFirst || remaining == 0 {
-            flush()
-        } else if wasEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interval) { [weak self] in
-                self?.flush()
-            }
+        guard let image else {
+            dpLog("Thumbnail capture failed for window \(id)")
+            return
         }
-    }
-
-    private func flush() {
-        guard !pending.isEmpty else { return }
-        sentFirst = true
-        let batch = pending
-        pending.removeAll()
-        deliver?(batch)
+        if let deliver {
+            deliver([id: image])
+        } else {
+            pending[id] = image
+        }
     }
 }

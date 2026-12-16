@@ -23,6 +23,8 @@ struct Checks {
         checkPreviewSwitch()
         checkSlowTail()
         checkOverlayCapture()
+        checkSelectedCard()
+        checkCaptureOrder()
         checkPreviewFit()
         checkL10nParity()
 
@@ -250,6 +252,14 @@ struct Checks {
         let abandoned = manager.loadThumbnails(for: [4], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
         expect(abandoned.isEmpty && manager.cachedThumbnail(for: 4, maxSize: 120, scale: 1) == nil,
                "leaving the Dock discards even a fully prepared hover")
+
+        manager.isPreviewVisible = false
+        manager.loadThumbnails(for: [5, 6], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        manager.isPreviewVisible = true
+        let reordered = manager.loadThumbnails(for: [6, 5], maxSize: 120, scale: 1, capture: { _ in image }) { _ in }
+        expect(Set(reordered.keys) == [5, 6], "changing priority does not discard prepared cards")
+
     }
 
     // A WindowServer read already in progress cannot be interrupted. Replacing
@@ -328,7 +338,47 @@ struct Checks {
         expect(delivered == [10], "a hidden overlay cannot receive a late full-size image")
     }
 
+    /// Occupy both slots, then move selection to the end of the row. Once
+    /// one slot opens, the overlay and its card should be next in that order.
+    static func checkSelectedCard() {
+        let manager = WindowManager()
+        manager.isPreviewVisible = true
+        let image = makeImage(width: 160, height: 100, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let releaseSecond = DispatchSemaphore(value: 0)
+        var delivered: [CGWindowID] = []
+        manager.loadThumbnails(for: [1, 2, 3, 4, 5], maxSize: 120, scale: 1, capture: { id in
+            if id == 1 { await awaitCapture(releaseFirst) }
+            if id == 2 { await awaitCapture(releaseSecond) }
+            return image
+        }) { delivered.append(contentsOf: $0.keys) }
+        manager.captureFullImage(windowID: 5, capture: { _ in image }) { _ in delivered.append(0) }
+        releaseFirst.signal()
+        let deadline = Date().addingTimeInterval(1)
+        while delivered.count < 5, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        expect(delivered == [1, 0, 5, 3, 4], "prioritize the new selection while keeping the rest in order")
+        releaseSecond.signal()
+        manager.isPreviewVisible = false
+    }
+
     // MARK: - Preview layout
+
+    static func checkCaptureOrder() {
+        let row = PreviewMetrics(preferred: 200, count: 12, available: 1904, scale: 2)
+        let center = row.captureOrder(count: 12, nearX: 952)
+        expect(Array(center.prefix(2)) == [5, 6], "fill the two cards over a centered icon first")
+        expect(center.sorted() == Array(0..<12), "schedule every card exactly once")
+        expect(row.captureOrder(count: 12, nearX: -40).first == 0, "left Dock starts at the first card")
+        expect(row.captureOrder(count: 12, nearX: 2000).first == 11, "right Dock starts at the last card")
+        let narrow = PreviewMetrics(preferred: 200, count: 60, available: 1008, scale: 1)
+        let scroll = narrow.captureOrder(count: 60, nearX: 1008)
+        expect(Set(scroll.prefix(9)) == Set(0..<9), "fill visible cards before those past the scroll edge")
+        expect(scroll.sorted() == Array(0..<60), "scrolling rows retain every card")
+        let slightlyClipped = PreviewMetrics(preferred: 200, count: 12, available: 1264, scale: 1)
+        expect(slightlyClipped.captureOrder(count: 12, nearX: 1220).first == 11,
+               "a card with its center visible remains reachable at the right edge")
+    }
 
     /// A row of cards must fit the screen: cards past its edge can't be reached.
     static func checkPreviewFit() {

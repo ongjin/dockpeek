@@ -109,7 +109,7 @@ Click the menubar icon → **Settings...** (or press **Cmd+,**) to open the sett
 1. A `CGEventTap` (session-level) intercepts global left-click events
 2. A fast geometric check determines if the click is in the Dock area
 3. Accessibility API identifies which app icon was clicked
-4. DockPeek checks on-screen windows against Accessibility and shows cached thumbnails immediately. ScreenCaptureKit captures individual windows at the requested thumbnail size. Cards fill in as the results arrive.
+4. DockPeek checks on-screen windows against Accessibility and shows cached thumbnails immediately. ScreenCaptureKit loads thumbnails nearest the Dock icon first. Selecting a card with the mouse or arrow keys moves it to the front of the capture queue without rearranging the cards.
 5. A floating preview panel is displayed with keyboard navigation and snap controls
 6. Selecting a window activates it via the SkyLight private API (same approach as AltTab)
 7. A background watchdog monitors accessibility permission to prevent system freezes if revoked

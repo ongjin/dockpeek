@@ -47,11 +47,15 @@
 
 다른 Dock 앱으로 hover 가 옮겨가면 dismiss+재페이드 없이 `showPreview(reuse:)` 로 `rootView` 만 교체.
 
-> 함정: **fade-out 중인 패널은 재사용하지 않는다**(`isReusing = reuse && isPresenting`). `isPresenting` 은 닫기 시작하는 순간 false가 되어 썸네일 작업도 취소된다. 애니메이션 dismiss(0.12s) 동안에도 `isVisible` 은 true 라서, 그 사이 재사용하면 alpha 가 0 으로 끝나 보이지 않는 패널이 클릭을 가로챈다. 이 경우엔 새로 띄우는 경로(alpha 0 → fade-in)를 탄다.
+> 함정: **fade-out 중인 패널은 재사용하지 않는다**(`isReusing = reuse && isPresenting`). `isPresenting` 은 닫기 시작하는 순간 false가 되어 썸네일 작업도 취소된다. 애니메이션 dismiss(0.12s) 동안에도 `isVisible` 은 true 라서, 그 사이 재사용하면 alpha 가 0 으로 끝나 보이지 않는 패널이 클릭을 가로챈다. 이 경우엔 패널을 새로 표시한다. 클릭은 처음부터 불투명하게 표시하고 호버에만 페이드인을 적용한다.
 
 > 함정: 늦게 도착한 썸네일은 `updateThumbnails` 가 **창 ID 로 병합**한다. 목록을 통째로 교체하면 그 사이 다른 앱으로 넘어간 패널이 이전 앱 내용으로 덮이거나 닫은 카드가 되살아난다.
 
 > 함정: `NSHostingView.fittingSize` 는 rootView 교체 직후 한 runloop 늦으므로, reframe 을 `DispatchQueue.main.async`(+`isVisible`/`dismissGeneration` 가드)로 미룬다. 이 지연을 없애면 첫 프레임이 잘못된 크기로 뜬다.
+
+## 카드 표시와 캡처 순서
+
+화면에 보이는 순서는 저장된 창 순서를 따른다. `PreviewPanel.captureOrder` 는 화면 가장자리에서 패널이 밀리는 거리까지 감안해 Dock 아이콘의 가로 위치를 구한다. 카드 중심이 스크롤 영역 안에 있으면 아이콘과 가까운 순서대로 캡처하고, 나머지는 원래 순서대로 이어서 캡처한다. 마우스나 방향키로 다른 창을 선택하면 확대 이미지와 해당 카드가 대기 중인 다른 작업보다 앞선다.
 
 ## 패널 크기: 화면 폭에 맞춘다
 

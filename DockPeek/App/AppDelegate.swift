@@ -629,6 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
 
     private func scheduleHover(for pid: pid_t) {
         let start = DispatchTime.now()
+        windowManager.primeWindowLookup()
         let show = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.hoverTimer = nil
@@ -652,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
             let metrics = self.previewPanel.previewMetrics(
                 CGFloat(self.appState.thumbnailSize), count: windows.count, near: point
             )
-            _ = self.previewWindows(windows, metrics: metrics)
+            self.prepareThumbnails(windows, metrics: metrics, near: point)
         }
         DispatchQueue.main.asyncAfter(deadline: start + Self.hoverFirstDelay, execute: show)
     }
@@ -961,34 +962,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
 
     // MARK: - Preview
 
-    private func previewWindows(_ windows: [WindowInfo], metrics: PreviewMetrics) -> [WindowInfo] {
-        // Cache hits render immediately; misses are captured off the main thread
-        // and merged into the panel when ready.
-        var enriched = windows
-        var missingIDs: [CGWindowID] = []
-        for i in enriched.indices {
-            if let cached = windowManager.cachedThumbnail(
-                for: enriched[i].id, maxSize: metrics.thumbnailSize, scale: metrics.scale
-            ) {
-                enriched[i].thumbnail = cached
-            } else {
-                missingIDs.append(enriched[i].id)
-            }
+    private func prepareThumbnails(_ windows: [WindowInfo], metrics: PreviewMetrics, near point: CGPoint) {
+        windowManager.useWindowLookup(for: windows)
+        let order = previewPanel.captureOrder(count: windows.count, metrics: metrics, near: point)
+        var missing: [CGWindowID] = []
+        for i in order {
+            let window = windows[i]
+            window.thumbnail = windowManager.cachedThumbnail(
+                for: window.id, maxSize: metrics.thumbnailSize, scale: metrics.scale
+            )
+            if window.thumbnail == nil { missing.append(window.id) }
         }
 
         let ready = windowManager.loadThumbnails(
-            for: missingIDs, maxSize: metrics.thumbnailSize, scale: metrics.scale
+            for: missing, maxSize: metrics.thumbnailSize, scale: metrics.scale
         ) { [weak self] thumbnails in
             guard let self, self.previewIsVisible else { return }
             self.previewPanel.updateThumbnails(thumbnails)
         }
 
         if !ready.isEmpty {
-            for i in enriched.indices where enriched[i].thumbnail == nil {
-                enriched[i].thumbnail = ready[enriched[i].id]
+            for window in windows where window.thumbnail == nil {
+                window.thumbnail = ready[window.id]
             }
         }
-        return enriched
     }
 
     private func showPreviewForWindows(_ windows: [WindowInfo], at point: CGPoint, interactive: Bool, reuse: Bool = false) {
@@ -998,9 +995,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, EventTapManagerDelegat
             CGFloat(appState.thumbnailSize), count: windows.count, near: point
         )
 
-        let enriched = previewWindows(windows, metrics: metrics)
+        prepareThumbnails(windows, metrics: metrics, near: point)
         previewPanel.showPreview(
-            windows: enriched,
+            windows: windows,
             metrics: metrics,
             showTitles: true,
             backgroundOpacity: CGFloat(appState.previewOpacity),

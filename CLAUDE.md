@@ -101,7 +101,7 @@ hover 경로는 event tap 과 별개로 `AppDelegate` 의 adaptive 폴링이 담
 - **`make dev` 안 쓰고 재설치/`brew upgrade` 하면 권한 날아감**: CRITICAL RULES 참고.
 - **좌표 변환은 primary 높이로만**: per-screen 높이로 바꾸면 멀티모니터에서 미리보기/오버레이 위치가 틀어진다. → [architecture.md](docs/claude/architecture.md)
 - **커서는 절대 움직이지 않는다 (load-bearing 원칙)**: `CGWarpMouseCursorPosition` 이나 보이는 synthetic 마우스 이벤트 금지. 현재 코드에 위반은 없다 — 예전 "새 창을 primary 로" 기능이 Dock 클릭 때 커서를 primary 로 옮기던 `warpCursorToPrimaryBriefly()` 는 제거했다. **되살리지 말 것.** 새 창 배치는 `appDidLaunch` 의 AX 이동(창이 뜬 뒤 primary 로 옮김)만 쓴다. Dock launch display 도 커서가 아니라 `CGMainDisplayID` 로 잡아야 한다(경험적 검증).
-- **ScreenCaptureKit**은 창 목록을 비동기로 조회한다. Dock 클릭 판정은 기존 CG·AX 경로에서 끝내고, 썸네일과 오버레이만 `WindowCapture` 에 요청한다. 첫 호버는 권한 확인 후 0.2초에 준비를 시작하고 0.5초에 대상을 재확인해 표시한다. → [private-apis.md](docs/claude/private-apis.md)
+- **ScreenCaptureKit**은 창 목록을 비동기로 조회한다. Dock 클릭 판정은 기존 CG·AX 경로에서 끝내고, 썸네일과 오버레이만 `WindowCapture` 에 요청한다. 첫 호버 예약 시 기존 권한으로 창 목록만 먼저 조회한다. 0.2초에 썸네일 준비를 시작하고 0.5초에 대상을 재확인해 표시한다. → [private-apis.md](docs/claude/private-apis.md)
 - **self-signed → 백신 false-positive & Gatekeeper**: 정상이며 의도된 것. private API 를 들어내서 "고치려" 하지 말 것. → [private-apis.md](docs/claude/private-apis.md)
 - **Dock anchor 는 Dock 을 재시작(`killall Dock`)한다**: 토글/방향 변경 시 1회, idempotent. → [architecture.md](docs/claude/architecture.md)
 - **프리뷰 인터랙션 모델은 load-bearing**: hover 프리뷰는 키보드를 잡지 않는다(잡으면 타이핑 freeze 재발) + 좀비 프리뷰 방지 3중 + dwell/속도/오버슈트 dismiss 게이팅 + Dock이 있는 화면의 배율에 맞춰 썸네일 축소, 80pt에서도 넘치면 가로 스크롤 + Dock 을 벗어나면 `lastHoveredBundleID` 초기화. → [preview-ux.md](docs/claude/preview-ux.md)

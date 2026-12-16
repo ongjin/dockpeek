@@ -143,13 +143,18 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         let frame = calculateFrame(size: hosting.fittingSize, nearPoint: point)
 
         setFrame(frame, display: true)
-        alphaValue = 0
+        // Clicks need the titles and controls immediately. Keep the softer
+        // entrance for passive hover previews.
+        alphaValue = grabsKeyboard ? 1 : 0
         orderFrontRegardless()
-        if grabsKeyboard { makeKey() }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
+        if grabsKeyboard {
+            makeKey()
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().alphaValue = 1
+            }
         }
 
         setupDismissMonitors(onDismiss: onDismiss)
@@ -159,38 +164,11 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
     /// that are no longer shown (card closed, or the panel moved on to another
     /// app) are ignored, so a stale capture can't replace the current content.
     func updateThumbnails(_ thumbnails: [CGWindowID: NSImage]) {
-        guard isVisible, let metrics = storedMetrics,
-              let onSelect = storedOnSelect,
-              let onClose = storedOnClose,
-              let onSnap = storedOnSnap,
-              let onDismiss = storedOnDismiss,
-              let onHoverWindow = storedOnHoverWindow else { return }
-
-        var windows = storedWindows
-        var changed = false
-        for i in windows.indices {
-            guard let thumbnail = thumbnails[windows[i].id] else { continue }
-            windows[i].thumbnail = thumbnail
-            changed = true
-        }
-        guard changed else { return }
-
-        storedWindows = windows
-        let content = PreviewContentView(
-            windows: windows,
-            metrics: metrics,
-            showTitles: storedShowTitles,
-            backgroundOpacity: storedBackgroundOpacity,
-            useAccentTint: storedUseAccentTint,
-            onSelect: onSelect,
-            onClose: onClose,
-            onSnap: onSnap,
-            onDismiss: onDismiss,
-            onHoverWindow: onHoverWindow,
-            navState: navState
-        )
-        if let hosting = contentView as? NSHostingView<AnyView> {
-            hosting.rootView = AnyView(content)
+        guard isPresenting else { return }
+        for window in storedWindows {
+            if let image = thumbnails[window.id] {
+                window.thumbnail = image
+            }
         }
     }
 
@@ -292,6 +270,12 @@ final class PreviewPanel: NSPanel, NSWindowDelegate {
         let width = screen?.visibleFrame.width ?? .greatestFiniteMagnitude
         return PreviewMetrics(preferred: preferred, count: count, available: width - Self.dockGap * 2,
                               scale: screen?.backingScaleFactor ?? 2)
+    }
+
+    func captureOrder(count: Int, metrics: PreviewMetrics, near point: CGPoint) -> [Int] {
+        let width = min(metrics.availableWidth, PreviewMetrics.rowWidth(count: count, thumbnailSize: metrics.thumbnailSize))
+        let frame = calculateFrame(size: NSSize(width: width, height: 0), nearPoint: point)
+        return metrics.captureOrder(count: count, nearX: point.x - frame.minX)
     }
 
     private func calculateFrame(size: NSSize, nearPoint: CGPoint) -> NSRect {

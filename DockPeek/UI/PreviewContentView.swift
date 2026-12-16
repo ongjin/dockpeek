@@ -24,6 +24,17 @@ struct PreviewMetrics {
         return availableWidth - Self.outerPadding * 2
     }
 
+    /// Only the capture queue follows the pointer. The row keeps its stable order.
+    func captureOrder(count: Int, nearX: CGFloat) -> [Int] {
+        let card = thumbnailSize + 2 * Self.cardPadding
+        let step = card + Self.cardSpacing
+        let firstCenter = Self.outerPadding + card / 2
+        let visible = (0..<count).prefix { firstCenter + CGFloat($0) * step <= availableWidth - Self.outerPadding }
+        let target = (nearX - firstCenter) / step
+        let nearest = visible.sorted { abs(CGFloat($0) - target) < abs(CGFloat($1) - target) }
+        return nearest + Array(visible.count..<count)
+    }
+
     /// Width of a row of `count` cards.
     static func rowWidth(count: Int, thumbnailSize: CGFloat) -> CGFloat {
         let cards = CGFloat(count) * (thumbnailSize + cardPadding * 2)
@@ -121,7 +132,7 @@ struct PreviewContentView: View {
         let highlighted = highlightedID == w.id
 
         VStack(spacing: 4) {
-            thumbnailView(w)
+            ThumbnailView(window: w)
                 .frame(width: thumbnailSize, height: thumbnailSize * PreviewMetrics.thumbnailAspect)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
@@ -219,10 +230,14 @@ struct PreviewContentView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    @ViewBuilder
-    private func thumbnailView(_ w: WindowInfo) -> some View {
-        if let img = w.thumbnail {
+// Observe each bitmap separately so arriving images don't rebuild the row.
+private struct ThumbnailView: View {
+    let window: WindowInfo
+
+    var body: some View {
+        if let img = window.thumbnail {
             Image(nsImage: img)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
